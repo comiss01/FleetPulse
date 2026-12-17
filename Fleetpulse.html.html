@@ -1,0 +1,3569 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FleetPulse PostGIS — Multi-Tenant GPS Telemetry & Alerts</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+          },
+          colors: {
+            slateops: {
+              950: '#070b12',
+              900: '#0d1320',
+              850: '#121a2b',
+              800: '#182237',
+              750: '#1f2c46',
+              700: '#293959',
+            }
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    :root {
+      color-scheme: dark;
+    }
+
+    body {
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      background-color: #070b12;
+      color: #e2e8f0;
+      overflow-x: hidden;
+    }
+
+    .font-mono-tabular {
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #0d1320;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #243352;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #334873;
+    }
+
+    #fleet-map {
+      width: 100%;
+      height: 100%;
+      min-height: 360px;
+      background: #0b1220;
+      z-index: 1;
+    }
+
+    .leaflet-container {
+      background: #0b1220;
+      font-family: 'Inter', sans-serif;
+    }
+
+    .leaflet-tile-pane {
+      filter: brightness(0.86) contrast(1.12) saturate(0.82) hue-rotate(188deg) invert(100%);
+    }
+
+    .leaflet-control-attribution {
+      background: rgba(13, 19, 32, 0.85) !important;
+      color: #94a3b8 !important;
+      border-top-left-radius: 8px;
+    }
+
+    .leaflet-control-attribution a {
+      color: #38bdf8 !important;
+    }
+
+    .leaflet-popup-content-wrapper,
+    .leaflet-popup-tip {
+      background: #121a2b !important;
+      color: #f1f5f9 !important;
+      border: 1px solid #293959;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55) !important;
+    }
+
+    .custom-marker-wrap {
+      position: relative;
+      width: 28px;
+      height: 28px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .custom-marker-heading {
+      position: absolute;
+      top: -3px;
+      width: 0;
+      height: 0;
+      border-left: 5px solid transparent;
+      border-right: 5px solid transparent;
+      border-bottom: 7px solid #ffffff;
+      transform-origin: 50% 17px;
+      opacity: 0.9;
+    }
+
+    .custom-marker-pin {
+      position: relative;
+      z-index: 2;
+      width: 22px;
+      height: 22px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 9999px;
+      border: 2px solid #ffffff;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.65);
+      transition: transform 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .custom-marker-pin.selected {
+      transform: scale(1.2);
+      box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.35), 0 8px 20px rgba(0, 0, 0, 0.8);
+    }
+
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(1.25); }
+    }
+
+    .live-pulse {
+      animation: pulseDot 1.8s infinite ease-in-out;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col bg-slateops-950 text-slate-100">
+  <!-- Toast Container -->
+  <div id="toast-container" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0"></div>
+
+  <!-- Top Navigation & Tenant Context Bar -->
+  <header class="sticky top-0 z-30 border-b border-slateops-750 bg-slateops-900/95 backdrop-blur">
+    <div class="max-w-[1600px] mx-auto px-3 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
+      <!-- Brand -->
+      <div class="flex items-center gap-3 min-w-0">
+        <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-sky-500 via-cyan-500 to-emerald-500 p-[1px] shadow-lg shadow-sky-950/60 shrink-0">
+          <div class="w-full h-full rounded-[11px] bg-slateops-950 flex items-center justify-center">
+            <svg class="w-5 h-5 text-sky-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </div>
+        </div>
+        <div class="min-w-0">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="font-bold text-base sm:text-lg tracking-tight text-white">FleetPulse PostGIS</span>
+            <span class="hidden md:inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-mono-tabular font-medium bg-sky-500/10 text-sky-300 border border-sky-500/25">
+              SRID:4326 Multi-Tenant
+            </span>
+          </div>
+          <p class="text-xs text-slate-400 truncate">Multi-Manufacturer GPS Telemetry &amp; Alerts Console</p>
+        </div>
+      </div>
+
+      <!-- Tenant, Backend Mode & Live Stream Controls -->
+      <div class="flex flex-wrap items-center gap-2 w-full xl:w-auto justify-between xl:justify-end">
+        <!-- Organization Selector -->
+        <div class="flex items-center gap-2 bg-slateops-850 border border-slateops-750 rounded-xl px-3 py-1.5">
+          <label for="org-selector" class="text-[11px] uppercase tracking-wider font-semibold text-slate-400 shrink-0">Org</label>
+          <select
+            id="org-selector"
+            class="bg-transparent text-xs sm:text-sm font-medium text-white focus:outline-none cursor-pointer pr-1"
+          ></select>
+        </div>
+
+        <!-- API URL & Mode -->
+        <div class="flex items-center gap-1.5 bg-slateops-850 border border-slateops-750 rounded-xl px-2.5 py-1.5">
+          <label for="api-url-input" class="text-[11px] uppercase tracking-wider font-semibold text-slate-400 shrink-0">API</label>
+          <input
+            id="api-url-input"
+            type="text"
+            value="http://localhost:8000"
+            class="w-36 sm:w-44 bg-slateops-950 border border-slateops-750 rounded-lg px-2 py-0.5 text-xs font-mono-tabular text-slate-100 focus:outline-none focus:border-sky-500"
+            placeholder="http://localhost:8000"
+          />
+          <button
+            id="connect-api-btn"
+            type="button"
+            class="px-2.5 py-1 rounded-lg text-xs font-medium bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/35 transition cursor-pointer"
+          >
+            Sync
+          </button>
+          <button
+            id="toggle-demo-mode-btn"
+            type="button"
+            class="px-2.5 py-1 rounded-lg text-xs font-medium bg-slateops-750 hover:bg-slateops-700 text-slate-200 border border-slateops-700 transition cursor-pointer"
+          >
+            Sim: ON
+          </button>
+        </div>
+
+        <!-- Live Stream Status & Pause/Resume -->
+        <div class="flex items-center gap-2 bg-slateops-850 border border-slateops-750 rounded-xl px-3 py-1.5">
+          <span id="sse-dot" class="w-2.5 h-2.5 rounded-full bg-emerald-400 live-pulse shrink-0"></span>
+          <span id="sse-status-text" class="text-xs font-medium text-emerald-300">Sim Stream Active</span>
+          <span class="text-slate-600">|</span>
+          <span id="sse-event-count" class="text-xs font-mono-tabular font-semibold text-sky-300">0</span>
+          <button
+            id="toggle-stream-btn"
+            type="button"
+            class="px-2.5 py-1 rounded-lg text-xs font-medium bg-slateops-750 hover:bg-slateops-700 text-slate-200 border border-slateops-700 transition cursor-pointer"
+          >
+            Pause
+          </button>
+        </div>
+
+        <!-- Geofences & Rules Drawer Trigger -->
+        <button
+          id="open-rules-drawer-btn"
+          type="button"
+          class="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 transition cursor-pointer"
+        >
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21" />
+            <line x1="9" y1="3" x2="9" y2="18" />
+            <line x1="15" y1="6" x2="15" y2="21" />
+          </svg>
+          <span>Geofences &amp; Rules</span>
+        </button>
+
+        <!-- Add Device Modal Trigger -->
+        <button
+          id="open-add-device-btn"
+          type="button"
+          class="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/35 transition cursor-pointer"
+        >
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg>
+          <span>+ Add Device</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- KPI Strip -->
+  <section class="max-w-[1600px] w-full mx-auto px-3 sm:px-6 pt-3">
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+      <div class="bg-slateops-900 border border-slateops-750 rounded-2xl px-4 py-3 flex items-center justify-between">
+        <div>
+          <p class="text-[11px] uppercase tracking-wider font-semibold text-slate-400">Tenant Trackers</p>
+          <p id="kpi-total-devices" class="text-xl sm:text-2xl font-bold font-mono-tabular text-white mt-0.5">0</p>
+        </div>
+        <div class="w-9 h-9 rounded-xl bg-sky-500/10 border border-sky-500/25 flex items-center justify-center text-sky-400 font-mono-tabular text-xs font-semibold">
+          GPS
+        </div>
+      </div>
+
+      <div class="bg-slateops-900 border border-slateops-750 rounded-2xl px-4 py-3 flex items-center justify-between">
+        <div>
+          <p class="text-[11px] uppercase tracking-wider font-semibold text-slate-400">Ignition ON / Moving</p>
+          <p id="kpi-moving-devices" class="text-xl sm:text-2xl font-bold font-mono-tabular text-emerald-400 mt-0.5">0</p>
+        </div>
+        <div class="w-9 h-9 rounded-xl bg-emerald-500/10 border border-emerald-500/25 flex items-center justify-center text-emerald-400 text-xs font-semibold">
+          IGN
+        </div>
+      </div>
+
+      <div class="bg-slateops-900 border border-slateops-750 rounded-2xl px-4 py-3 flex items-center justify-between">
+        <div>
+          <p class="text-[11px] uppercase tracking-wider font-semibold text-slate-400">Open Alerts</p>
+          <p id="kpi-open-alerts" class="text-xl sm:text-2xl font-bold font-mono-tabular text-amber-400 mt-0.5">0</p>
+        </div>
+        <div class="w-9 h-9 rounded-xl bg-amber-500/10 border border-amber-500/25 flex items-center justify-center text-amber-400 text-xs font-semibold">
+          ALR
+        </div>
+      </div>
+
+      <div class="bg-slateops-900 border border-slateops-750 rounded-2xl px-4 py-3 flex items-center justify-between">
+        <div>
+          <p class="text-[11px] uppercase tracking-wider font-semibold text-slate-400">Active Geofences</p>
+          <p id="kpi-active-fences" class="text-xl sm:text-2xl font-bold font-mono-tabular text-cyan-300 mt-0.5">0</p>
+        </div>
+        <div class="w-9 h-9 rounded-xl bg-cyan-500/10 border border-cyan-500/25 flex items-center justify-center text-cyan-300 text-xs font-semibold">
+          GEO
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Main Workspace -->
+  <main class="flex-1 max-w-[1600px] w-full mx-auto px-3 sm:px-6 py-3 grid grid-cols-1 xl:grid-cols-12 gap-3.5 items-start">
+    <!-- Left Column: Latest Positions -->
+    <section class="xl:col-span-3 bg-slateops-900 border border-slateops-750 rounded-2xl flex flex-col overflow-hidden xl:max-h-[calc(100vh-175px)]">
+      <div class="p-3.5 border-b border-slateops-750 space-y-2.5">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold text-white">Latest Positions</h2>
+            <p class="text-[11px] font-mono-tabular text-slate-400">GET /positions/latest</p>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button
+              id="fleet-add-device-btn"
+              type="button"
+              class="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 transition cursor-pointer"
+            >
+              + Device
+            </button>
+            <span id="filtered-devices-count" class="text-xs font-mono-tabular px-2 py-0.5 rounded-md bg-slateops-850 text-slate-300 border border-slateops-750">0</span>
+          </div>
+        </div>
+
+        <input
+          id="device-search-input"
+          type="text"
+          placeholder="Search IMEI, label, vendor, model..."
+          class="w-full px-3 py-1.5 rounded-xl text-xs bg-slateops-950 border border-slateops-750 text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+        />
+
+        <div class="grid grid-cols-2 gap-2">
+          <select
+            id="protocol-filter"
+            class="px-2.5 py-1.5 rounded-xl text-xs bg-slateops-950 border border-slateops-750 text-slate-200 focus:outline-none focus:border-sky-500"
+          >
+            <option value="ALL">All Manufacturers</option>
+            <option value="Teltonika">Teltonika</option>
+            <option value="Queclink">Queclink</option>
+            <option value="Concox">Concox / GT06</option>
+          </select>
+
+          <select
+            id="ignition-filter"
+            class="px-2.5 py-1.5 rounded-xl text-xs bg-slateops-950 border border-slateops-750 text-slate-200 focus:outline-none focus:border-sky-500"
+          >
+            <option value="ALL">Ignition: Any</option>
+            <option value="ON">Ignition: ON</option>
+            <option value="OFF">Ignition: OFF</option>
+          </select>
+        </div>
+
+        <label class="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
+          <input id="bbox-sync-checkbox" type="checkbox" class="rounded border-slate-600 bg-slateops-950 text-sky-500 focus:ring-0" />
+          <span>Sync filter to map viewport bbox</span>
+        </label>
+      </div>
+
+      <div id="device-list" class="p-2.5 space-y-2 overflow-y-auto flex-1"></div>
+    </section>
+
+    <!-- Center Column: Interactive Map + Trip History & PostGIS LineString Inspector -->
+    <section class="xl:col-span-6 space-y-3.5">
+      <div class="bg-slateops-900 border border-slateops-750 rounded-2xl overflow-hidden">
+        <div class="px-3.5 py-2.5 border-b border-slateops-750 flex flex-wrap items-center justify-between gap-2 bg-slateops-900">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="text-xs font-semibold text-white">Live Telemetry Map</span>
+            <span id="map-center-readout" class="text-[11px] font-mono-tabular text-slate-400">4.8960° N, 1.7554° W</span>
+          </div>
+
+          <div class="flex items-center gap-1.5 flex-wrap">
+            <button
+              id="toggle-geofences-btn"
+              type="button"
+              class="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 hover:bg-cyan-500/25 transition cursor-pointer"
+            >
+              Geofences: ON
+            </button>
+            <button
+              id="toggle-trail-btn"
+              type="button"
+              class="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-sky-500/15 text-sky-300 border border-sky-500/30 hover:bg-sky-500/25 transition cursor-pointer"
+            >
+              LineString: ON
+            </button>
+            <button
+              id="sim-step-btn"
+              type="button"
+              class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/35 hover:bg-emerald-500/30 transition cursor-pointer"
+            >
+              + Step Position
+            </button>
+            <button
+              id="sim-alert-btn"
+              type="button"
+              class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/35 hover:bg-amber-500/30 transition cursor-pointer"
+            >
+              ! Trigger Alert
+            </button>
+          </div>
+        </div>
+
+        <div class="relative h-[360px] sm:h-[420px] w-full">
+          <div id="fleet-map"></div>
+          <canvas id="fallback-map-canvas" class="hidden w-full h-full bg-slateops-950"></canvas>
+
+          <div class="hidden sm:flex items-center gap-3 absolute bottom-3 left-3 z-[400] bg-slateops-950/90 backdrop-blur border border-slateops-750 rounded-xl px-3 py-1.5 text-[11px] text-slate-300 shadow-lg">
+            <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-emerald-400"></span>Moving</span>
+            <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-sky-400"></span>Idle IGN ON</span>
+            <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-slate-400"></span>IGN OFF</span>
+            <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-rose-500"></span>Alert</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Trip History & PostGIS LineString Inspector -->
+      <div class="bg-slateops-900 border border-slateops-750 rounded-2xl overflow-hidden">
+        <div class="px-4 py-3 border-b border-slateops-750 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div class="flex items-center gap-2 flex-wrap">
+              <h2 class="text-sm font-semibold text-white">Trip History &amp; PostGIS LineString</h2>
+              <span id="trip-device-badge" class="text-xs font-mono-tabular px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-300 border border-sky-500/25">None</span>
+            </div>
+            <p class="text-[11px] font-mono-tabular text-slate-400 mt-0.5">GET /devices/{device_id}/trips</p>
+          </div>
+          <div class="flex items-center gap-1.5 flex-wrap">
+            <button
+              id="trip-playback-btn"
+              type="button"
+              class="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 cursor-pointer"
+            >
+              Play
+            </button>
+            <button data-trip-hours="6" type="button" class="trip-window-btn px-2.5 py-1 rounded-lg text-xs font-medium bg-slateops-850 hover:bg-slateops-750 text-slate-300 border border-slateops-750 cursor-pointer">6h</button>
+            <button data-trip-hours="24" type="button" class="trip-window-btn px-2.5 py-1 rounded-lg text-xs font-medium bg-sky-500/20 text-sky-300 border border-sky-500/35 cursor-pointer">24h</button>
+            <button data-trip-hours="72" type="button" class="trip-window-btn px-2.5 py-1 rounded-lg text-xs font-medium bg-slateops-850 hover:bg-slateops-750 text-slate-300 border border-slateops-750 cursor-pointer">72h</button>
+          </div>
+        </div>
+
+        <!-- Scrubber Bar -->
+        <div class="px-4 py-2 bg-slateops-950/70 border-b border-slateops-800 flex items-center gap-3">
+          <span class="text-[10px] uppercase tracking-wider font-mono-tabular text-slate-400 shrink-0">Scrub</span>
+          <input
+            id="trip-scrubber"
+            type="range"
+            min="0"
+            max="0"
+            value="0"
+            class="w-full accent-sky-400 cursor-pointer"
+          />
+          <span id="trip-scrub-label" class="text-[11px] font-mono-tabular text-sky-300 shrink-0">0 / 0</span>
+        </div>
+
+        <!-- Summary Metrics -->
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 p-3.5 border-b border-slateops-750 bg-slateops-950/50">
+          <div class="bg-slateops-900 border border-slateops-800 rounded-xl px-3 py-2">
+            <p class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">point_count</p>
+            <p id="trip-point-count" class="text-sm font-bold font-mono-tabular text-white mt-0.5">0</p>
+          </div>
+          <div class="bg-slateops-900 border border-slateops-800 rounded-xl px-3 py-2">
+            <p class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">distance_km</p>
+            <p id="trip-distance-km" class="text-sm font-bold font-mono-tabular text-cyan-300 mt-0.5">0.000 km</p>
+          </div>
+          <div class="bg-slateops-900 border border-slateops-800 rounded-xl px-3 py-2">
+            <p class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">max_speed_kph</p>
+            <p id="trip-max-speed" class="text-sm font-bold font-mono-tabular text-amber-300 mt-0.5">0.0 km/h</p>
+          </div>
+          <div class="bg-slateops-900 border border-slateops-800 rounded-xl px-3 py-2">
+            <p class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">Window (UTC)</p>
+            <p id="trip-window-range" class="text-[11px] font-mono-tabular text-emerald-300 mt-1 truncate">—</p>
+          </div>
+        </div>
+
+        <!-- Points Table -->
+        <div class="max-h-52 overflow-auto">
+          <table class="w-full text-left border-collapse text-xs">
+            <thead class="sticky top-0 bg-slateops-850 text-slate-400 uppercase text-[10px] tracking-wider border-b border-slateops-750">
+              <tr>
+                <th class="py-2 px-3">Recorded (UTC)</th>
+                <th class="py-2 px-3">Lat, Lon</th>
+                <th class="py-2 px-3">Speed</th>
+                <th class="py-2 px-3">Heading</th>
+                <th class="py-2 px-3">IGN</th>
+              </tr>
+            </thead>
+            <tbody id="trip-points-tbody" class="divide-y divide-slateops-800 font-mono-tabular"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Column: Open Alerts & Acknowledge Workflow -->
+    <section class="xl:col-span-3 bg-slateops-900 border border-slateops-750 rounded-2xl flex flex-col overflow-hidden xl:max-h-[calc(100vh-175px)]">
+      <div class="p-3.5 border-b border-slateops-750 space-y-2.5">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold text-white">Open Alerts</h2>
+            <p class="text-[11px] font-mono-tabular text-slate-400">GET /alerts/open · POST /acknowledge</p>
+          </div>
+          <span id="open-alerts-badge" class="text-xs font-mono-tabular font-semibold px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30">0</span>
+        </div>
+
+        <div class="flex items-center gap-2 bg-slateops-950 border border-slateops-750 rounded-xl px-3 py-1.5">
+          <label for="operator-name-input" class="text-[11px] text-slate-400 shrink-0">Operator:</label>
+          <input
+            id="operator-name-input"
+            type="text"
+            value="Ops Dispatcher"
+            class="w-full bg-transparent text-xs text-slate-100 focus:outline-none"
+            placeholder="Operator name"
+          />
+        </div>
+
+        <select
+          id="alert-type-filter"
+          class="w-full px-2.5 py-1.5 rounded-xl text-xs bg-slateops-950 border border-slateops-750 text-slate-200 focus:outline-none focus:border-sky-500"
+        >
+          <option value="ALL">All Alert Types</option>
+          <option value="overspeed">overspeed</option>
+          <option value="geofence_enter">geofence_enter</option>
+          <option value="geofence_exit">geofence_exit</option>
+          <option value="offline_timeout">offline_timeout</option>
+        </select>
+      </div>
+
+      <div id="open-alerts-list" class="p-2.5 space-y-2.5 overflow-y-auto flex-1"></div>
+
+      <div class="border-t border-slateops-750 bg-slateops-950/70 p-3">
+        <p class="text-[10px] uppercase tracking-wider font-semibold text-slate-400 mb-1.5">Stream &amp; Audit Log</p>
+        <div id="audit-activity-log" class="space-y-1 max-h-24 overflow-y-auto text-[11px] font-mono-tabular text-slate-300"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Geofences & Alert Rules Drawer -->
+  <div id="rules-drawer-backdrop" class="fixed inset-0 z-40 bg-black/70 backdrop-blur-xs hidden flex justify-end">
+    <aside class="w-full max-w-xl bg-slateops-900 border-l border-slateops-750 h-full flex flex-col shadow-2xl">
+      <div class="px-5 py-4 border-b border-slateops-750 flex items-center justify-between">
+        <div>
+          <h2 class="text-base font-bold text-white">Geofences &amp; Alert Rules</h2>
+          <p id="drawer-org-subtitle" class="text-xs text-slate-400"></p>
+        </div>
+        <button
+          id="close-rules-drawer-btn"
+          type="button"
+          class="p-2 rounded-xl bg-slateops-850 hover:bg-slateops-750 text-slate-300 border border-slateops-700 cursor-pointer"
+          aria-label="Close drawer"
+        >
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="p-5 overflow-y-auto space-y-6 flex-1">
+        <!-- Active Geofences -->
+        <section class="space-y-2.5">
+          <h3 class="text-xs uppercase tracking-wider font-semibold text-cyan-300">Tenant Geofences (GeoJSON Polygon)</h3>
+          <div id="drawer-geofences-list" class="space-y-2"></div>
+        </section>
+
+        <!-- Create Geofence Form -->
+        <section class="bg-slateops-950 border border-slateops-750 rounded-2xl p-4 space-y-3">
+          <h3 class="text-xs uppercase tracking-wider font-semibold text-cyan-300">Create Test Geofence</h3>
+          <form id="add-geofence-form" class="space-y-3">
+            <div>
+              <label for="new-gf-name" class="block text-xs text-slate-300 mb-1">Geofence Name</label>
+              <input
+                id="new-gf-name"
+                type="text"
+                required
+                placeholder="e.g., West Quay Staging Area"
+                class="w-full px-3 py-2 rounded-xl text-xs bg-slateops-900 border border-slateops-750 text-white focus:outline-none focus:border-cyan-500"
+              />
+            </div>
+            <div>
+              <label for="new-gf-geojson" class="block text-xs text-slate-300 mb-1">GeoJSON Polygon (or Polygon Feature)</label>
+              <textarea
+                id="new-gf-geojson"
+                rows="4"
+                required
+                class="w-full px-3 py-2 rounded-xl text-xs font-mono-tabular bg-slateops-900 border border-slateops-750 text-white focus:outline-none focus:border-cyan-500"
+              >{"type":"Polygon","coordinates":[[[-1.762,4.902],[-1.750,4.902],[-1.750,4.894],[-1.762,4.894],[-1.762,4.902]]]}</textarea>
+            </div>
+            <button
+              type="submit"
+              class="w-full py-2 px-4 rounded-xl text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 text-slateops-950 transition cursor-pointer"
+            >
+              Add Geofence
+            </button>
+          </form>
+        </section>
+
+        <!-- Alert Rules -->
+        <section class="space-y-2.5">
+          <h3 class="text-xs uppercase tracking-wider font-semibold text-amber-300">Tenant Alert Rules</h3>
+          <div id="drawer-rules-list" class="space-y-2"></div>
+        </section>
+
+        <!-- Create Alert Rule Form -->
+        <section class="bg-slateops-950 border border-slateops-750 rounded-2xl p-4 space-y-3">
+          <h3 class="text-xs uppercase tracking-wider font-semibold text-sky-300">Add Alert Rule</h3>
+          <form id="add-rule-form" class="space-y-3">
+            <div>
+              <label for="new-rule-name" class="block text-xs text-slate-300 mb-1">Rule Name</label>
+              <input
+                id="new-rule-name"
+                type="text"
+                required
+                placeholder="e.g., Terminal Speed Limit 85 km/h"
+                class="w-full px-3 py-2 rounded-xl text-xs bg-slateops-900 border border-slateops-750 text-white focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label for="new-rule-type" class="block text-xs text-slate-300 mb-1">Rule Type</label>
+                <select
+                  id="new-rule-type"
+                  class="w-full px-3 py-2 rounded-xl text-xs bg-slateops-900 border border-slateops-750 text-white focus:outline-none focus:border-sky-500"
+                >
+                  <option value="overspeed">overspeed</option>
+                  <option value="geofence_enter">geofence_enter</option>
+                  <option value="geofence_exit">geofence_exit</option>
+                  <option value="offline_timeout">offline_timeout</option>
+                </select>
+              </div>
+
+              <div>
+                <label for="new-rule-severity" class="block text-xs text-slate-300 mb-1">Severity</label>
+                <select
+                  id="new-rule-severity"
+                  class="w-full px-3 py-2 rounded-xl text-xs bg-slateops-900 border border-slateops-750 text-white focus:outline-none focus:border-sky-500"
+                >
+                  <option value="warning">warning</option>
+                  <option value="critical">critical</option>
+                  <option value="info">info</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="threshold-speed-group" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label for="new-rule-max-speed" class="block text-xs text-slate-300 mb-1">Max Speed (max_speed_kph)</label>
+                <input
+                  id="new-rule-max-speed"
+                  type="number"
+                  min="1"
+                  max="300"
+                  value="85"
+                  class="w-full px-3 py-2 rounded-xl text-xs font-mono-tabular bg-slateops-900 border border-slateops-750 text-white focus:outline-none focus:border-sky-500"
+                />
+              </div>
+              <div>
+                <label for="new-rule-cooldown" class="block text-xs text-slate-300 mb-1">Cooldown (seconds)</label>
+                <input
+                  id="new-rule-cooldown"
+                  type="number"
+                  min="10"
+                  max="86400"
+                  value="300"
+                  class="w-full px-3 py-2 rounded-xl text-xs font-mono-tabular bg-slateops-900 border border-slateops-750 text-white focus:outline-none focus:border-sky-500"
+                />
+              </div>
+            </div>
+
+            <div id="threshold-offline-group" class="hidden">
+              <label for="new-rule-timeout" class="block text-xs text-slate-300 mb-1">Offline Timeout (timeout_seconds)</label>
+              <input
+                id="new-rule-timeout"
+                type="number"
+                min="30"
+                max="86400"
+                value="900"
+                class="w-full px-3 py-2 rounded-xl text-xs font-mono-tabular bg-slateops-900 border border-slateops-750 text-white focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <div id="threshold-geofence-group" class="hidden">
+              <label for="new-rule-geofence" class="block text-xs text-slate-300 mb-1">Target Geofence</label>
+              <select
+                id="new-rule-geofence"
+                class="w-full px-3 py-2 rounded-xl text-xs bg-slateops-900 border border-slateops-750 text-white focus:outline-none focus:border-sky-500"
+              ></select>
+            </div>
+
+            <button
+              type="submit"
+              class="w-full py-2 px-4 rounded-xl text-xs font-semibold bg-sky-500 hover:bg-sky-400 text-slateops-950 transition cursor-pointer"
+            >
+              Save Alert Rule
+            </button>
+          </form>
+        </section>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Add Device Modal -->
+  <div id="add-device-modal-backdrop" class="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs hidden flex items-center justify-center p-4">
+    <div class="w-full max-w-xl bg-slateops-900 border border-slateops-750 rounded-2xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
+      <div class="px-5 py-4 border-b border-slateops-750 flex items-center justify-between">
+        <div>
+          <h2 class="text-base font-bold text-white">Register GPS Tracker</h2>
+          <p id="add-device-org-subtitle" class="text-xs text-slate-400"></p>
+        </div>
+        <button
+          id="close-add-device-modal-btn"
+          type="button"
+          class="p-2 rounded-xl bg-slateops-850 hover:bg-slateops-750 text-slate-300 border border-slateops-700 cursor-pointer"
+          aria-label="Close add device modal"
+        >
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+
+      <form id="add-device-form" class="p-5 overflow-y-auto space-y-4">
+        <div id="add-device-error-banner" class="hidden rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"></div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          <div>
+            <label for="new-dev-imei" class="block text-xs font-medium text-slate-300 mb-1">IMEI (Required, 8-32 chars)</label>
+            <input
+              id="new-dev-imei"
+              type="text"
+              required
+              minlength="8"
+              maxlength="32"
+              pattern="[A-Za-z0-9]{8,32}"
+              placeholder="e.g., 352093089911223"
+              class="w-full px-3 py-2 rounded-xl text-xs font-mono-tabular bg-slateops-950 border border-slateops-750 text-white focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+
+          <div>
+            <label for="new-dev-label" class="block text-xs font-medium text-slate-300 mb-1">Fleet Label (Optional)</label>
+            <input
+              id="new-dev-label"
+              type="text"
+              maxlength="80"
+              placeholder="e.g., Quay Crane Truck TK-09"
+              class="w-full px-3 py-2 rounded-xl text-xs bg-slateops-950 border border-slateops-750 text-white focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+          <div>
+            <label for="new-dev-manufacturer" class="block text-xs font-medium text-slate-300 mb-1">Manufacturer</label>
+            <select
+              id="new-dev-manufacturer"
+              class="w-full px-3 py-2 rounded-xl text-xs bg-slateops-950 border border-slateops-750 text-white focus:outline-none focus:border-emerald-500"
+            >
+              <option value="Teltonika">Teltonika</option>
+              <option value="Queclink">Queclink</option>
+              <option value="Concox">Concox / GT06</option>
+              <option value="CUSTOM">Custom...</option>
+            </select>
+          </div>
+
+          <div>
+            <label for="new-dev-model" class="block text-xs font-medium text-slate-300 mb-1">Model</label>
+            <input
+              id="new-dev-model"
+              type="text"
+              required
+              maxlength="64"
+              value="FMB920"
+              placeholder="e.g., FMB920, GV300W, GT06N"
+              class="w-full px-3 py-2 rounded-xl text-xs bg-slateops-950 border border-slateops-750 text-white focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+
+          <div>
+            <label for="new-dev-protocol" class="block text-xs font-medium text-slate-300 mb-1">Protocol Code</label>
+            <input
+              id="new-dev-protocol"
+              type="text"
+              required
+              maxlength="32"
+              value="teltonika_0x08"
+              placeholder="e.g., teltonika_0x08"
+              class="w-full px-3 py-2 rounded-xl text-xs font-mono-tabular bg-slateops-950 border border-slateops-750 text-white focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+        </div>
+
+        <div id="new-dev-custom-mfr-wrap" class="hidden">
+          <label for="new-dev-custom-manufacturer" class="block text-xs font-medium text-slate-300 mb-1">Custom Manufacturer Name</label>
+          <input
+            id="new-dev-custom-manufacturer"
+            type="text"
+            maxlength="64"
+            placeholder="e.g., Ruptela, Meitrack, Coban"
+            class="w-full px-3 py-2 rounded-xl text-xs bg-slateops-950 border border-slateops-750 text-white focus:outline-none focus:border-emerald-500"
+          />
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          <div>
+            <label for="new-dev-status" class="block text-xs font-medium text-slate-300 mb-1">Device Status</label>
+            <select
+              id="new-dev-status"
+              class="w-full px-3 py-2 rounded-xl text-xs bg-slateops-950 border border-slateops-750 text-white focus:outline-none focus:border-emerald-500"
+            >
+              <option value="active">active</option>
+              <option value="provisioning">provisioning</option>
+              <option value="maintenance">maintenance</option>
+              <option value="retired">retired</option>
+            </select>
+          </div>
+
+          <div>
+            <label for="new-dev-serial" class="block text-xs font-medium text-slate-300 mb-1">Serial Number</label>
+            <input
+              id="new-dev-serial"
+              type="text"
+              maxlength="64"
+              placeholder="Optional hardware S/N"
+              class="w-full px-3 py-2 rounded-xl text-xs font-mono-tabular bg-slateops-950 border border-slateops-750 text-white focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          <div>
+            <label for="new-dev-iccid" class="block text-xs font-medium text-slate-300 mb-1">SIM ICCID</label>
+            <input
+              id="new-dev-iccid"
+              type="text"
+              maxlength="32"
+              placeholder="Optional 18-22 digit ICCID"
+              class="w-full px-3 py-2 rounded-xl text-xs font-mono-tabular bg-slateops-950 border border-slateops-750 text-white focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+
+          <div>
+            <label for="new-dev-msisdn" class="block text-xs font-medium text-slate-300 mb-1">SIM MSISDN</label>
+            <input
+              id="new-dev-msisdn"
+              type="text"
+              maxlength="24"
+              placeholder="Optional e.g. +233240000000"
+              class="w-full px-3 py-2 rounded-xl text-xs font-mono-tabular bg-slateops-950 border border-slateops-750 text-white focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+        </div>
+
+        <div class="bg-slateops-950/80 border border-slateops-800 rounded-xl p-3.5 space-y-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] uppercase tracking-wider font-semibold text-cyan-300">Optional Initial Coordinates (SRID 4326)</span>
+            <button
+              id="fill-org-center-btn"
+              type="button"
+              class="text-[11px] text-sky-300 hover:text-sky-200 underline cursor-pointer"
+            >
+              Use Tenant Center
+            </button>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label for="new-dev-lat" class="block text-xs text-slate-300 mb-1">Latitude (-90 to 90)</label>
+              <input
+                id="new-dev-lat"
+                type="number"
+                step="any"
+                min="-90"
+                max="90"
+                placeholder="e.g., 4.8960"
+                class="w-full px-3 py-2 rounded-xl text-xs font-mono-tabular bg-slateops-900 border border-slateops-750 text-white focus:outline-none focus:border-cyan-500"
+              />
+            </div>
+            <div>
+              <label for="new-dev-lon" class="block text-xs text-slate-300 mb-1">Longitude (-180 to 180)</label>
+              <input
+                id="new-dev-lon"
+                type="number"
+                step="any"
+                min="-180"
+                max="180"
+                placeholder="e.g., -1.7554"
+                class="w-full px-3 py-2 rounded-xl text-xs font-mono-tabular bg-slateops-900 border border-slateops-750 text-white focus:outline-none focus:border-cyan-500"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div class="pt-1 flex items-center justify-end gap-2.5">
+          <button
+            id="cancel-add-device-btn"
+            type="button"
+            class="px-4 py-2 rounded-xl text-xs font-medium bg-slateops-850 hover:bg-slateops-750 text-slate-300 border border-slateops-700 cursor-pointer"
+          >
+            Cancel
+          </button>
+          <button
+            id="submit-add-device-btn"
+            type="submit"
+            class="px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-slateops-950 transition cursor-pointer"
+          >
+            Save Device
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Remove / Retire Device Confirmation Modal -->
+  <div id="remove-device-modal-backdrop" class="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs hidden flex items-center justify-center p-4">
+    <div class="w-full max-w-lg bg-slateops-900 border border-slateops-750 rounded-2xl shadow-2xl overflow-hidden flex flex-col">
+      <div class="px-5 py-4 border-b border-slateops-750 flex items-center justify-between">
+        <div>
+          <h2 class="text-base font-bold text-white">Remove or Retire GPS Tracker</h2>
+          <p id="remove-device-org-subtitle" class="text-xs text-slate-400"></p>
+        </div>
+        <button
+          id="close-remove-device-modal-btn"
+          type="button"
+          class="p-2 rounded-xl bg-slateops-850 hover:bg-slateops-750 text-slate-300 border border-slateops-700 cursor-pointer"
+          aria-label="Close remove device modal"
+        >
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="p-5 space-y-4">
+        <div id="remove-device-error-banner" class="hidden rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"></div>
+
+        <div class="bg-slateops-950 border border-slateops-750 rounded-xl p-3.5 space-y-1.5 text-xs">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-slate-400">Tracker:</span>
+            <span id="rem-dev-label" class="font-semibold text-white"></span>
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-slate-400">IMEI:</span>
+            <span id="rem-dev-imei" class="font-mono-tabular text-sky-300"></span>
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-slate-400">Hardware:</span>
+            <span id="rem-dev-hardware" class="font-mono-tabular text-slate-200"></span>
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-slate-400">Current Status:</span>
+            <span id="rem-dev-status" class="font-mono-tabular text-amber-300"></span>
+          </div>
+        </div>
+
+        <div class="space-y-2">
+          <p class="text-xs font-semibold text-slate-200">Choose Removal Action</p>
+          <label class="flex items-start gap-2.5 p-3 rounded-xl bg-slateops-950/70 border border-slateops-800 cursor-pointer">
+            <input type="radio" name="remove-device-action" value="delete" checked class="mt-0.5 accent-rose-500" />
+            <div class="text-xs">
+              <div class="font-semibold text-rose-300">Remove Device Permanently (DELETE)</div>
+              <p class="text-slate-400 mt-0.5">
+                Removes the tracker from the active fleet, clears its live map position and trip trail if selected, and resolves/removes open alerts for this device.
+              </p>
+            </div>
+          </label>
+          <label class="flex items-start gap-2.5 p-3 rounded-xl bg-slateops-950/70 border border-slateops-800 cursor-pointer">
+            <input type="radio" name="remove-device-action" value="retire" class="mt-0.5 accent-amber-400" />
+            <div class="text-xs">
+              <div class="font-semibold text-amber-300">Retire Device (status = 'retired')</div>
+              <p class="text-slate-400 mt-0.5">
+                Marks the tracker as <span class="font-mono-tabular text-slate-200">retired</span> with ignition off and zero speed while retaining inventory metadata.
+              </p>
+            </div>
+          </label>
+        </div>
+
+        <div class="pt-1 flex items-center justify-end gap-2.5">
+          <button
+            id="cancel-remove-device-btn"
+            type="button"
+            class="px-4 py-2 rounded-xl text-xs font-medium bg-slateops-850 hover:bg-slateops-750 text-slate-300 border border-slateops-700 cursor-pointer"
+          >
+            Cancel
+          </button>
+          <button
+            id="confirm-remove-device-btn"
+            type="button"
+            class="px-4 py-2 rounded-xl text-xs font-semibold bg-rose-500 hover:bg-rose-400 text-white transition cursor-pointer"
+          >
+            Confirm Action
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // =========================================================================
+    // Strict Error & Input Hygiene Helpers
+    // =========================================================================
+    function escapeHtml(value) {
+      if (value === null || value === undefined) return '';
+      return String(value)
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#39;');
+    }
+
+    function safeNumber(val, fallback = 0) {
+      const n = Number(val);
+      return Number.isFinite(n) ? n : fallback;
+    }
+
+    function safeJsonParse(raw, fallback = null) {
+      if (typeof raw !== 'string') return raw ?? fallback;
+      try {
+        return JSON.parse(raw);
+      } catch (_err) {
+        return fallback;
+      }
+    }
+
+    function isValidLatLon(lat, lon) {
+      return (
+        typeof lat === 'number' &&
+        typeof lon === 'number' &&
+        Number.isFinite(lat) &&
+        Number.isFinite(lon) &&
+        lat >= -90 &&
+        lat <= 90 &&
+        lon >= -180 &&
+        lon <= 180
+      );
+    }
+
+    function formatUtcShort(isoStr) {
+      if (!isoStr) return '—';
+      const d = new Date(isoStr);
+      if (Number.isNaN(d.getTime())) return escapeHtml(String(isoStr));
+      return d.toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+    }
+
+    function formatRelTime(isoStr) {
+      if (!isoStr) return '—';
+      const ts = new Date(isoStr).getTime();
+      if (Number.isNaN(ts)) return '—';
+      const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+      if (diffSec < 60) return `${diffSec}s ago`;
+      const min = Math.floor(diffSec / 60);
+      if (min < 60) return `${min}m ago`;
+      const hr = Math.floor(min / 60);
+      return `${hr}h ${min % 60}m ago`;
+    }
+
+    function haversineKm(lat1, lon1, lat2, lon2) {
+      if (!isValidLatLon(lat1, lon1) || !isValidLatLon(lat2, lon2)) return 0;
+      const R = 6371.0;
+      const toRad = (d) => (d * Math.PI) / 180;
+      const dLat = toRad(lat2 - lat1);
+      const dLon = toRad(lon2 - lon1);
+      const a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(toRad(lat1)) *
+          Math.cos(toRad(lat2)) *
+          Math.sin(dLon / 2) *
+          Math.sin(dLon / 2);
+      const km = 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      return Number.isFinite(km) ? km : 0;
+    }
+
+    function showToast(title, message, tone = 'info') {
+      const container = document.getElementById('toast-container');
+      if (!container) return;
+      const toneMap = {
+        info: 'border-sky-500/40 bg-slateops-900 text-sky-200',
+        success: 'border-emerald-500/40 bg-slateops-900 text-emerald-200',
+        warning: 'border-amber-500/40 bg-slateops-900 text-amber-200',
+        danger: 'border-rose-500/40 bg-slateops-900 text-rose-200',
+      };
+      const el = document.createElement('div');
+      el.className = `pointer-events-auto border rounded-xl px-3.5 py-2.5 shadow-xl text-xs transition-all duration-200 ${toneMap[tone] || toneMap.info}`;
+
+      const titleDiv = document.createElement('div');
+      titleDiv.className = 'font-semibold';
+      titleDiv.textContent = String(title || '');
+
+      const msgDiv = document.createElement('div');
+      msgDiv.className = 'text-slate-300 mt-0.5';
+      msgDiv.textContent = String(message || '');
+
+      el.appendChild(titleDiv);
+      el.appendChild(msgDiv);
+      container.appendChild(el);
+
+      setTimeout(() => {
+        el.style.opacity = '0';
+        el.style.transform = 'translateY(6px)';
+        setTimeout(() => el.remove(), 220);
+      }, 3400);
+    }
+
+    function appendLog(text) {
+      const ts = new Date().toTimeString().slice(0, 8);
+      state.activityLog.unshift({ ts, text: String(text || '') });
+      state.activityLog = state.activityLog.slice(0, 35);
+      renderActivityLog();
+    }
+
+    // =========================================================================
+    // Seed Data & State
+    // =========================================================================
+    const ORGANIZATIONS = [
+      {
+        organization_id: '11111111-1111-4111-8111-111111111111',
+        name: 'Takoradi Port & Rail Ops',
+        slug: 'takoradi-port-rail',
+        center: [4.8960, -1.7554],
+        zoom: 13,
+      },
+      {
+        organization_id: '22222222-2222-4222-8222-222222222222',
+        name: 'Gulf Coast Logistics',
+        slug: 'gulf-coast-logistics',
+        center: [4.9085, -1.7680],
+        zoom: 13,
+      },
+    ];
+
+    function makePastIso(minutesAgo) {
+      return new Date(Date.now() - minutesAgo * 60 * 1000).toISOString();
+    }
+
+    // GeoJSON coordinates are [lon, lat]; helper converts to Leaflet [lat, lon]
+    function geojsonRingToLatLngs(ring) {
+      if (!Array.isArray(ring)) return [];
+      return ring
+        .filter((pt) => Array.isArray(pt) && pt.length >= 2)
+        .map(([lon, lat]) => [safeNumber(lat), safeNumber(lon)])
+        .filter(([lat, lon]) => isValidLatLon(lat, lon));
+    }
+
+    function createInitialState() {
+      return {
+        activeOrgId: ORGANIZATIONS[0].organization_id,
+        selectedDeviceId: 'dev-tk-01',
+        pendingRemoveDeviceId: null,
+        tripHours: 24,
+        scrubIndex: null,
+        playbackTimer: null,
+        apiBaseUrl: 'http://localhost:8000',
+        demoMode: true,
+        apiConnected: false,
+        eventSource: null,
+        streamPaused: false,
+        eventCount: 0,
+        showGeofences: true,
+        showTrail: true,
+        bboxSync: false,
+        viewportBbox: null,
+
+        geofences: [
+          {
+            geofence_id: 'gf-harbour-gate',
+            organization_id: '11111111-1111-4111-8111-111111111111',
+            name: 'Takoradi Harbour Gate Zone',
+            description: 'Port perimeter & weighbridge apron',
+            fence_type: 'polygon',
+            is_active: true,
+            geojson: {
+              type: 'Polygon',
+              coordinates: [[
+                [-1.7565, 4.9045],
+                [-1.7440, 4.9052],
+                [-1.7435, 4.8955],
+                [-1.7550, 4.8942],
+                [-1.7565, 4.9045],
+              ]],
+            },
+          },
+          {
+            geofence_id: 'gf-industrial-corridor',
+            organization_id: '11111111-1111-4111-8111-111111111111',
+            name: 'Industrial Corridor',
+            description: 'Heavy haulage & rail siding zone',
+            fence_type: 'polygon',
+            is_active: true,
+            geojson: {
+              type: 'Polygon',
+              coordinates: [[
+                [-1.7740, 4.9160],
+                [-1.7580, 4.9175],
+                [-1.7575, 4.9070],
+                [-1.7730, 4.9060],
+                [-1.7740, 4.9160],
+              ]],
+            },
+          },
+          {
+            geofence_id: 'gf-gulf-depot',
+            organization_id: '22222222-2222-4222-8222-222222222222',
+            name: 'Sekondi Bulk Fuel Depot',
+            description: 'Tank farm loading bay & staging yard',
+            fence_type: 'polygon',
+            is_active: true,
+            geojson: {
+              type: 'Polygon',
+              coordinates: [[
+                [-1.7780, 4.9250],
+                [-1.7630, 4.9265],
+                [-1.7620, 4.9155],
+                [-1.7770, 4.9145],
+                [-1.7780, 4.9250],
+              ]],
+            },
+          },
+        ],
+
+        alertRules: [
+          {
+            rule_id: 'rule-os-100',
+            organization_id: '11111111-1111-4111-8111-111111111111',
+            name: 'Harbour Approach Speed Limit (85 km/h)',
+            rule_type: 'overspeed',
+            geofence_id: null,
+            threshold_config: { max_speed_kph: 85, cooldown_seconds: 300 },
+            severity: 'warning',
+            is_active: true,
+          },
+          {
+            rule_id: 'rule-gf-enter-1',
+            organization_id: '11111111-1111-4111-8111-111111111111',
+            name: 'Harbour Gate Entry Alert',
+            rule_type: 'geofence_enter',
+            geofence_id: 'gf-harbour-gate',
+            threshold_config: {},
+            severity: 'info',
+            is_active: true,
+          },
+          {
+            rule_id: 'rule-off-1',
+            organization_id: '11111111-1111-4111-8111-111111111111',
+            name: 'Tracker Offline Timeout (15m)',
+            rule_type: 'offline_timeout',
+            geofence_id: null,
+            threshold_config: { timeout_seconds: 900 },
+            severity: 'critical',
+            is_active: true,
+          },
+          {
+            rule_id: 'rule-os-2',
+            organization_id: '22222222-2222-4222-8222-222222222222',
+            name: 'Highway Tanker Overspeed (90 km/h)',
+            rule_type: 'overspeed',
+            geofence_id: null,
+            threshold_config: { max_speed_kph: 90, cooldown_seconds: 300 },
+            severity: 'warning',
+            is_active: true,
+          },
+        ],
+
+        devices: [
+          {
+            device_id: 'dev-tk-01',
+            organization_id: '11111111-1111-4111-8111-111111111111',
+            label: 'Hauler TK-01',
+            imei: '352093084410291',
+            manufacturer: 'Teltonika',
+            model: 'FMB920',
+            protocol_code: 'teltonika_c8',
+            status: 'active',
+            recorded_at: makePastIso(0.2),
+            received_at: makePastIso(0.2),
+            latitude: 4.8998,
+            longitude: -1.7512,
+            speed_kph: 44.5,
+            heading_deg: 68,
+            ignition: true,
+            battery_pct: 94,
+            alert_flag: false,
+            vendor_extras: { codec: '0x08', sats: 15 },
+          },
+          {
+            device_id: 'dev-tk-02',
+            organization_id: '11111111-1111-4111-8111-111111111111',
+            label: 'Container Carrier TK-02',
+            imei: '867844003012625',
+            manufacturer: 'Queclink',
+            model: 'GV300W',
+            protocol_code: 'queclink_gtfri',
+            status: 'active',
+            recorded_at: makePastIso(0.4),
+            received_at: makePastIso(0.4),
+            latitude: 4.9115,
+            longitude: -1.7650,
+            speed_kph: 92.0,
+            heading_deg: 112,
+            ignition: true,
+            battery_pct: 81,
+            alert_flag: true,
+            vendor_extras: { msg_type: '+RESP:GTFRI', gnss: 13 },
+          },
+          {
+            device_id: 'dev-tk-03',
+            organization_id: '11111111-1111-4111-8111-111111111111',
+            label: 'Yard Shunter TK-03',
+            imei: '860145049921084',
+            manufacturer: 'Concox',
+            model: 'GT06N',
+            protocol_code: 'gt06_0x12',
+            status: 'active',
+            recorded_at: makePastIso(1.5),
+            received_at: makePastIso(1.5),
+            latitude: 4.8925,
+            longitude: -1.7610,
+            speed_kph: 0.0,
+            heading_deg: 195,
+            ignition: false,
+            battery_pct: 67,
+            alert_flag: false,
+            vendor_extras: { gt06_proto: '0x12', serial: 418 },
+          },
+          {
+            device_id: 'dev-tk-04',
+            organization_id: '11111111-1111-4111-8111-111111111111',
+            label: 'Rail Link Van TK-04',
+            imei: '359632107784512',
+            manufacturer: 'Teltonika',
+            model: 'FMC130',
+            protocol_code: 'teltonika_c8e',
+            status: 'active',
+            recorded_at: makePastIso(24),
+            received_at: makePastIso(24),
+            latitude: 4.9035,
+            longitude: -1.7695,
+            speed_kph: 0.0,
+            heading_deg: 270,
+            ignition: false,
+            battery_pct: 29,
+            alert_flag: true,
+            vendor_extras: { codec: '0x8E', nx_count: 1 },
+          },
+          {
+            device_id: 'dev-gc-01',
+            organization_id: '22222222-2222-4222-8222-222222222222',
+            label: 'Tanker GC-01',
+            imei: '354812095512309',
+            manufacturer: 'Teltonika',
+            model: 'FMB920',
+            protocol_code: 'teltonika_c8',
+            status: 'active',
+            recorded_at: makePastIso(0.3),
+            received_at: makePastIso(0.3),
+            latitude: 4.9195,
+            longitude: -1.7710,
+            speed_kph: 53.0,
+            heading_deg: 145,
+            ignition: true,
+            battery_pct: 89,
+            alert_flag: false,
+            vendor_extras: { codec: '0x08', sats: 14 },
+          },
+          {
+            device_id: 'dev-gc-02',
+            organization_id: '22222222-2222-4222-8222-222222222222',
+            label: 'Flatbed GC-02',
+            imei: '867844009911204',
+            manufacturer: 'Queclink',
+            model: 'GV300W',
+            protocol_code: 'queclink_gtfri',
+            status: 'active',
+            recorded_at: makePastIso(0.7),
+            received_at: makePastIso(0.7),
+            latitude: 4.8980,
+            longitude: -1.7590,
+            speed_kph: 28.0,
+            heading_deg: 310,
+            ignition: true,
+            battery_pct: 76,
+            alert_flag: false,
+            vendor_extras: { msg_type: '+RESP:GTFRI', gnss: 11 },
+          },
+        ],
+
+        positionsByDevice: {
+          'dev-tk-01': [
+            { position_id: 901, recorded_at: makePastIso(45), latitude: 4.8910, longitude: -1.7640, speed_kph: 36.0, heading_deg: 72, altitude_m: 14, ignition: true, odometer_km: 14210.4, is_valid_fix: true },
+            { position_id: 902, recorded_at: makePastIso(32), latitude: 4.8942, longitude: -1.7585, speed_kph: 48.0, heading_deg: 64, altitude_m: 19, ignition: true, odometer_km: 14212.1, is_valid_fix: true },
+            { position_id: 903, recorded_at: makePastIso(18), latitude: 4.8975, longitude: -1.7545, speed_kph: 51.2, heading_deg: 66, altitude_m: 22, ignition: true, odometer_km: 14214.0, is_valid_fix: true },
+            { position_id: 904, recorded_at: makePastIso(0.2), latitude: 4.8998, longitude: -1.7512, speed_kph: 44.5, heading_deg: 68, altitude_m: 25, ignition: true, odometer_km: 14215.6, is_valid_fix: true },
+          ],
+          'dev-tk-02': [
+            { position_id: 911, recorded_at: makePastIso(40), latitude: 4.9152, longitude: -1.7715, speed_kph: 62.0, heading_deg: 115, altitude_m: 31, ignition: true, odometer_km: 8830.0, is_valid_fix: true },
+            { position_id: 912, recorded_at: makePastIso(22), latitude: 4.9134, longitude: -1.7682, speed_kph: 78.5, heading_deg: 110, altitude_m: 29, ignition: true, odometer_km: 8833.4, is_valid_fix: true },
+            { position_id: 913, recorded_at: makePastIso(0.4), latitude: 4.9115, longitude: -1.7650, speed_kph: 92.0, heading_deg: 112, altitude_m: 28, ignition: true, odometer_km: 8836.9, is_valid_fix: true },
+          ],
+          'dev-tk-03': [
+            { position_id: 921, recorded_at: makePastIso(35), latitude: 4.8950, longitude: -1.7595, speed_kph: 18.0, heading_deg: 210, altitude_m: 12, ignition: true, odometer_km: 5012.2, is_valid_fix: true },
+            { position_id: 922, recorded_at: makePastIso(12), latitude: 4.8925, longitude: -1.7610, speed_kph: 0.0, heading_deg: 195, altitude_m: 11, ignition: false, odometer_km: 5013.0, is_valid_fix: true },
+          ],
+          'dev-tk-04': [
+            { position_id: 931, recorded_at: makePastIso(90), latitude: 4.9060, longitude: -1.7720, speed_kph: 41.0, heading_deg: 130, altitude_m: 20, ignition: true, odometer_km: 22190.5, is_valid_fix: true },
+            { position_id: 932, recorded_at: makePastIso(24), latitude: 4.9035, longitude: -1.7695, speed_kph: 0.0, heading_deg: 270, altitude_m: 18, ignition: false, odometer_km: 22192.1, is_valid_fix: true },
+          ],
+          'dev-gc-01': [
+            { position_id: 941, recorded_at: makePastIso(30), latitude: 4.9235, longitude: -1.7745, speed_kph: 46.0, heading_deg: 142, altitude_m: 27, ignition: true, odometer_km: 31044.8, is_valid_fix: true },
+            { position_id: 942, recorded_at: makePastIso(0.3), latitude: 4.9195, longitude: -1.7710, speed_kph: 53.0, heading_deg: 145, altitude_m: 24, ignition: true, odometer_km: 31047.2, is_valid_fix: true },
+          ],
+          'dev-gc-02': [
+            { position_id: 951, recorded_at: makePastIso(25), latitude: 4.8950, longitude: -1.7550, speed_kph: 34.0, heading_deg: 312, altitude_m: 16, ignition: true, odometer_km: 19402.0, is_valid_fix: true },
+            { position_id: 952, recorded_at: makePastIso(0.7), latitude: 4.8980, longitude: -1.7590, speed_kph: 28.0, heading_deg: 310, altitude_m: 18, ignition: true, odometer_km: 19403.9, is_valid_fix: true },
+          ],
+        },
+
+        alerts: [
+          {
+            alert_id: 5001,
+            organization_id: '11111111-1111-4111-8111-111111111111',
+            rule_id: 'rule-os-100',
+            device_id: 'dev-tk-02',
+            geofence_id: null,
+            alert_type: 'overspeed',
+            severity: 'warning',
+            status: 'open',
+            triggered_at: makePastIso(1.2),
+            latitude: 4.9115,
+            longitude: -1.7650,
+            details: { speed_kph: 92.0, max_speed_kph: 85, road: 'Industrial Link' },
+          },
+          {
+            alert_id: 5002,
+            organization_id: '11111111-1111-4111-8111-111111111111',
+            rule_id: 'rule-off-1',
+            device_id: 'dev-tk-04',
+            geofence_id: null,
+            alert_type: 'offline_timeout',
+            severity: 'critical',
+            status: 'open',
+            triggered_at: makePastIso(9),
+            latitude: 4.9035,
+            longitude: -1.7695,
+            details: { timeout_seconds: 900, silent_seconds: 1440 },
+          },
+          {
+            alert_id: 5003,
+            organization_id: '11111111-1111-4111-8111-111111111111',
+            rule_id: 'rule-gf-enter-1',
+            device_id: 'dev-tk-01',
+            geofence_id: 'gf-harbour-gate',
+            alert_type: 'geofence_enter',
+            severity: 'info',
+            status: 'open',
+            triggered_at: makePastIso(4),
+            latitude: 4.8998,
+            longitude: -1.7512,
+            details: { geofence_name: 'Takoradi Harbour Gate Zone', transition: 'geofence_enter' },
+          },
+          {
+            alert_id: 5004,
+            organization_id: '22222222-2222-4222-8222-222222222222',
+            rule_id: 'rule-os-2',
+            device_id: 'dev-gc-01',
+            geofence_id: 'gf-gulf-depot',
+            alert_type: 'geofence_exit',
+            severity: 'warning',
+            status: 'open',
+            triggered_at: makePastIso(6),
+            latitude: 4.9195,
+            longitude: -1.7710,
+            details: { geofence_name: 'Sekondi Bulk Fuel Depot', transition: 'geofence_exit' },
+          },
+        ],
+
+        activityLog: [
+          { ts: new Date().toTimeString().slice(0, 8), text: 'Dashboard initialized in resilient Sim/API mode' },
+        ],
+        nextAlertId: 5005,
+        nextPositionId: 1000,
+      };
+    }
+
+    const state = createInitialState();
+
+    // =========================================================================
+    // Tenant Selectors
+    // =========================================================================
+    function getActiveOrg() {
+      return ORGANIZATIONS.find((o) => o.organization_id === state.activeOrgId) || ORGANIZATIONS[0];
+    }
+
+    function getOrgDevices() {
+      return state.devices.filter((d) => d.organization_id === state.activeOrgId);
+    }
+
+    function getOrgGeofences() {
+      return state.geofences.filter((g) => g.organization_id === state.activeOrgId);
+    }
+
+    function getOrgOpenAlerts() {
+      return state.alerts.filter(
+        (a) => a.organization_id === state.activeOrgId && a.status === 'open'
+      );
+    }
+
+    function getOrgRules() {
+      return state.alertRules.filter((r) => r.organization_id === state.activeOrgId);
+    }
+
+    function getMarkerColor(dev) {
+      if (!dev) return '#38bdf8';
+      if (dev.alert_flag || safeNumber(dev.speed_kph) > 85) return '#f43f5e';
+      if (!dev.ignition) return '#94a3b8';
+      if (safeNumber(dev.speed_kph) > 2) return '#34d399';
+      return '#38bdf8';
+    }
+
+    // =========================================================================
+    // Backend REST & SSE Integration with Silent Demo Fallback
+    // =========================================================================
+    function normalizeBaseUrl(rawUrl) {
+      const trimmed = String(rawUrl || '').trim().replace(/\/+$/, '');
+      if (!trimmed) return '';
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+        }
+      } catch (_err) {
+        return '';
+      }
+      return '';
+    }
+
+    function closeEventSource() {
+      if (state.eventSource) {
+        try {
+          state.eventSource.close();
+        } catch (_err) {
+          // Ignore close errors
+        }
+        state.eventSource = null;
+      }
+    }
+
+    async function fetchJsonSafe(url, options = {}) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 3500);
+      try {
+        const res = await fetch(url, { ...options, signal: controller.signal });
+        let data = null;
+        try {
+          data = await res.json();
+        } catch (_parseErr) {
+          data = null;
+        }
+        return { ok: res.ok, status: res.status, data };
+      } catch (_err) {
+        return null;
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+
+    async function syncFromBackend(showFeedback = false) {
+      const base = normalizeBaseUrl(document.getElementById('api-url-input').value);
+      state.apiBaseUrl = base || 'http://localhost:8000';
+      if (!base) {
+        state.apiConnected = false;
+        state.demoMode = true;
+        renderStreamStatus();
+        if (showFeedback) showToast('Invalid API URL', 'Using local simulation mode.', 'warning');
+        return;
+      }
+
+      const orgId = encodeURIComponent(state.activeOrgId);
+      const [latestRes, alertsRes, fencesRes] = await Promise.all([
+        fetchJsonSafe(`${base}/positions/latest?organization_id=${orgId}`),
+        fetchJsonSafe(`${base}/alerts/open?organization_id=${orgId}`),
+        fetchJsonSafe(`${base}/geofences?organization_id=${orgId}`),
+      ]);
+
+      const latestData = latestRes && latestRes.ok ? latestRes.data : null;
+      const alertsData = alertsRes && alertsRes.ok ? alertsRes.data : null;
+      const fencesData = fencesRes && fencesRes.ok ? fencesRes.data : null;
+
+      if (!Array.isArray(latestData)) {
+        state.apiConnected = false;
+        state.demoMode = true;
+        closeEventSource();
+        renderStreamStatus();
+        if (showFeedback) {
+          showToast('API Unreachable', 'Stayed in resilient simulation mode without errors.', 'info');
+        }
+        return;
+      }
+
+      state.apiConnected = true;
+      state.demoMode = false;
+
+      // Replace only active org's devices from backend
+      const otherOrgDevices = state.devices.filter((d) => d.organization_id !== state.activeOrgId);
+      const mappedDevices = latestData
+        .filter((item) => item && isValidLatLon(safeNumber(item.latitude), safeNumber(item.longitude)))
+        .map((item) => ({
+          device_id: String(item.device_id),
+          organization_id: state.activeOrgId,
+          label: String(item.label || item.model || item.imei || 'Tracker'),
+          imei: String(item.imei || ''),
+          manufacturer: String(item.manufacturer || 'Unknown'),
+          model: String(item.model || 'Model'),
+          protocol_code: String(item.protocol_code || 'normalized'),
+          status: String(item.device_status || item.status || 'active'),
+          recorded_at: item.recorded_at || new Date().toISOString(),
+          received_at: item.received_at || new Date().toISOString(),
+          latitude: safeNumber(item.latitude),
+          longitude: safeNumber(item.longitude),
+          speed_kph: safeNumber(item.speed_kph),
+          heading_deg: safeNumber(item.heading_deg),
+          ignition: Boolean(item.ignition),
+          battery_pct: item.battery_pct === null || item.battery_pct === undefined ? 0 : safeNumber(item.battery_pct),
+          alert_flag: false,
+          vendor_extras: safeJsonParse(item.vendor_extras, {}) || {},
+        }));
+
+      state.devices = [...otherOrgDevices, ...mappedDevices];
+      if (!mappedDevices.some((d) => d.device_id === state.selectedDeviceId)) {
+        state.selectedDeviceId = mappedDevices.length ? mappedDevices[0].device_id : null;
+      }
+
+      if (Array.isArray(alertsData)) {
+        const otherAlerts = state.alerts.filter((a) => a.organization_id !== state.activeOrgId);
+        const mappedAlerts = alertsData.map((a) => ({
+          alert_id: safeNumber(a.alert_id, state.nextAlertId++),
+          organization_id: state.activeOrgId,
+          rule_id: a.rule_id || null,
+          device_id: String(a.device_id || ''),
+          geofence_id: a.geofence_id || null,
+          alert_type: String(a.alert_type || 'alert'),
+          severity: String(a.severity || 'warning'),
+          status: String(a.status || 'open'),
+          triggered_at: a.triggered_at || new Date().toISOString(),
+          latitude: a.latitude === null || a.latitude === undefined ? null : safeNumber(a.latitude),
+          longitude: a.longitude === null || a.longitude === undefined ? null : safeNumber(a.longitude),
+          details: safeJsonParse(a.details, {}) || {},
+        }));
+        state.alerts = [...otherAlerts, ...mappedAlerts];
+      }
+
+      if (Array.isArray(fencesData)) {
+        const otherFences = state.geofences.filter((g) => g.organization_id !== state.activeOrgId);
+        const mappedFences = fencesData.map((g) => ({
+          geofence_id: String(g.geofence_id),
+          organization_id: state.activeOrgId,
+          name: String(g.name || 'Geofence'),
+          description: String(g.description || ''),
+          fence_type: String(g.fence_type || 'polygon'),
+          is_active: Boolean(g.is_active),
+          geojson: safeJsonParse(g.geojson, null),
+        }));
+        state.geofences = [...otherFences, ...mappedFences];
+      }
+
+      connectLiveSse();
+      await fetchTripHistoryForSelected();
+      renderAll(false);
+      appendLog(`Synced live API for ${getActiveOrg().name}`);
+      if (showFeedback) showToast('Live API Synced', `Connected to ${base}`, 'success');
+    }
+
+    function connectLiveSse() {
+      closeEventSource();
+      if (state.demoMode || state.streamPaused || typeof window.EventSource === 'undefined') {
+        renderStreamStatus();
+        return;
+      }
+
+      const url = `${state.apiBaseUrl}/stream/live?organization_id=${encodeURIComponent(state.activeOrgId)}`;
+      try {
+        const es = new EventSource(url);
+        state.eventSource = es;
+
+        es.addEventListener('position', (ev) => {
+          if (state.streamPaused) return;
+          const payload = safeJsonParse(ev.data, null);
+          if (!payload || String(payload.organization_id) !== state.activeOrgId) return;
+          const lat = safeNumber(payload.latitude);
+          const lon = safeNumber(payload.longitude);
+          if (!isValidLatLon(lat, lon)) return;
+
+          const dev = state.devices.find((d) => String(d.device_id) === String(payload.device_id));
+          if (dev) {
+            dev.latitude = lat;
+            dev.longitude = lon;
+            dev.speed_kph = safeNumber(payload.speed_kph);
+            dev.heading_deg = safeNumber(payload.heading_deg);
+            dev.ignition = Boolean(payload.ignition);
+            if (payload.battery_pct !== undefined && payload.battery_pct !== null) {
+              dev.battery_pct = safeNumber(payload.battery_pct);
+            }
+            dev.recorded_at = payload.recorded_at || new Date().toISOString();
+          }
+          state.eventCount += 1;
+          renderKpis();
+          renderDeviceList();
+          renderStreamStatus();
+          syncMapLayers(false);
+        });
+
+        es.addEventListener('alert', (ev) => {
+          if (state.streamPaused) return;
+          const payload = safeJsonParse(ev.data, null);
+          if (!payload || String(payload.organization_id) !== state.activeOrgId) return;
+          state.alerts.unshift({
+            alert_id: safeNumber(payload.alert_id, state.nextAlertId++),
+            organization_id: state.activeOrgId,
+            rule_id: payload.rule_id || null,
+            device_id: String(payload.device_id || ''),
+            geofence_id: payload.geofence_id || null,
+            alert_type: String(payload.alert_type || 'alert'),
+            severity: String(payload.severity || 'warning'),
+            status: 'open',
+            triggered_at: payload.triggered_at || new Date().toISOString(),
+            latitude: payload.latitude === undefined ? null : safeNumber(payload.latitude),
+            longitude: payload.longitude === undefined ? null : safeNumber(payload.longitude),
+            details: safeJsonParse(payload.details, {}) || {},
+          });
+          state.eventCount += 1;
+          renderOpenAlerts();
+          renderStreamStatus();
+          syncMapLayers(false);
+        });
+
+        es.onerror = () => {
+          closeEventSource();
+          state.apiConnected = false;
+          state.demoMode = true;
+          renderStreamStatus();
+        };
+      } catch (_err) {
+        state.apiConnected = false;
+        state.demoMode = true;
+      }
+      renderStreamStatus();
+    }
+
+    async function fetchTripHistoryForSelected() {
+      const devId = state.selectedDeviceId;
+      if (!devId || state.demoMode || !state.apiConnected) {
+        return;
+      }
+      const endAt = new Date().toISOString();
+      const startAt = new Date(Date.now() - state.tripHours * 3600 * 1000).toISOString();
+      const url =
+        `${state.apiBaseUrl}/devices/${encodeURIComponent(devId)}/trips` +
+        `?organization_id=${encodeURIComponent(state.activeOrgId)}` +
+        `&start_at=${encodeURIComponent(startAt)}&end_at=${encodeURIComponent(endAt)}` +
+        `&valid_only=true&include_geojson=true`;
+
+      const data = await fetchJsonSafe(url);
+      if (data && Array.isArray(data.points)) {
+        state.positionsByDevice[devId] = data.points.map((p, idx) => ({
+          position_id: safeNumber(p.position_id, idx + 1),
+          recorded_at: p.recorded_at || new Date().toISOString(),
+          latitude: safeNumber(p.latitude),
+          longitude: safeNumber(p.longitude),
+          speed_kph: safeNumber(p.speed_kph),
+          heading_deg: safeNumber(p.heading_deg),
+          altitude_m: p.altitude_m === null || p.altitude_m === undefined ? null : safeNumber(p.altitude_m),
+          ignition: p.ignition === null || p.ignition === undefined ? null : Boolean(p.ignition),
+          odometer_km: p.odometer_km === null || p.odometer_km === undefined ? null : safeNumber(p.odometer_km),
+          is_valid_fix: p.is_valid_fix !== false,
+        }));
+      }
+    }
+
+    // =========================================================================
+    // Map Controller (Leaflet + Offline Canvas Fallback)
+    // =========================================================================
+    let mapInstance = null;
+    const leafletReady = typeof window.L !== 'undefined';
+    const markerLayers = new Map();
+    let geofenceLayers = [];
+    let trailPolyline = null;
+    let scrubMarker = null;
+
+    function updateViewportBbox() {
+      if (!leafletReady || !mapInstance) return;
+      try {
+        const b = mapInstance.getBounds();
+        state.viewportBbox = {
+          minLon: b.getWest(),
+          maxLon: b.getEast(),
+          minLat: b.getSouth(),
+          maxLat: b.getNorth(),
+        };
+        if (state.bboxSync) {
+          renderDeviceList();
+        }
+      } catch (_err) {
+        // Ignore bounds errors during teardown
+      }
+    }
+
+    function initMap() {
+      const org = getActiveOrg();
+      const mapEl = document.getElementById('fleet-map');
+      const fallbackCanvas = document.getElementById('fallback-map-canvas');
+
+      if (!leafletReady) {
+        mapEl.classList.add('hidden');
+        fallbackCanvas.classList.remove('hidden');
+        drawFallbackCanvas();
+        return;
+      }
+
+      mapInstance = L.map('fleet-map', {
+        center: org.center,
+        zoom: org.zoom,
+        zoomControl: true,
+      });
+
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors',
+      }).addTo(mapInstance);
+
+      mapInstance.on('moveend', () => {
+        const c = mapInstance.getCenter();
+        const latDir = c.lat >= 0 ? 'N' : 'S';
+        const lonDir = c.lng >= 0 ? 'E' : 'W';
+        document.getElementById('map-center-readout').textContent =
+          `${Math.abs(c.lat).toFixed(4)}° ${latDir}, ${Math.abs(c.lng).toFixed(4)}° ${lonDir}`;
+        updateViewportBbox();
+      });
+    }
+
+    function extractGeofenceLatLngRings(gf) {
+      if (!gf || !gf.geojson) return [];
+      const geom = gf.geojson.type === 'Feature' ? gf.geojson.geometry : gf.geojson;
+      if (!geom || !geom.type || !Array.isArray(geom.coordinates)) return [];
+
+      if (geom.type === 'Polygon') {
+        return geom.coordinates.map(geojsonRingToLatLngs).filter((r) => r.length >= 3);
+      }
+      if (geom.type === 'MultiPolygon') {
+        const rings = [];
+        for (const poly of geom.coordinates) {
+          if (Array.isArray(poly)) {
+            for (const ring of poly) {
+              const converted = geojsonRingToLatLngs(ring);
+              if (converted.length >= 3) rings.push(converted);
+            }
+          }
+        }
+        return rings;
+      }
+      return [];
+    }
+
+    function drawFallbackCanvas() {
+      const canvas = document.getElementById('fallback-map-canvas');
+      if (!canvas || canvas.classList.contains('hidden')) return;
+      const rect = canvas.getBoundingClientRect();
+      const w = Math.max(300, Math.floor(rect.width));
+      const h = Math.max(260, Math.floor(rect.height));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      const org = getActiveOrg();
+
+      ctx.fillStyle = '#09101d';
+      ctx.fillRect(0, 0, w, h);
+
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.08)';
+      ctx.lineWidth = 1;
+      for (let x = 0; x < w; x += 40) {
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+        ctx.stroke();
+      }
+      for (let y = 0; y < h; y += 40) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+      }
+
+      const scale = 3400;
+      const toPx = (lat, lon) => [
+        w / 2 + (lon - org.center[1]) * scale,
+        h / 2 - (lat - org.center[0]) * scale,
+      ];
+
+      if (state.showGeofences) {
+        getOrgGeofences()
+          .filter((g) => g.is_active)
+          .forEach((gf) => {
+            const rings = extractGeofenceLatLngRings(gf);
+            rings.forEach((ring) => {
+              ctx.beginPath();
+              ring.forEach(([lat, lon], idx) => {
+                const [px, py] = toPx(lat, lon);
+                if (idx === 0) ctx.moveTo(px, py);
+                else ctx.lineTo(px, py);
+              });
+              ctx.closePath();
+              ctx.fillStyle = 'rgba(34, 211, 238, 0.14)';
+              ctx.fill();
+              ctx.strokeStyle = '#22d3ee';
+              ctx.lineWidth = 2;
+              ctx.stroke();
+            });
+          });
+      }
+
+      const pts = getFilteredTripPoints(state.selectedDeviceId);
+      if (state.showTrail && pts.length >= 2) {
+        ctx.beginPath();
+        pts.forEach((p, idx) => {
+          const [px, py] = toPx(p.latitude, p.longitude);
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 3;
+        ctx.stroke();
+      }
+
+      getOrgDevices().forEach((dev) => {
+        if (!isValidLatLon(dev.latitude, dev.longitude)) return;
+        const [px, py] = toPx(dev.latitude, dev.longitude);
+        const isSelected = dev.device_id === state.selectedDeviceId;
+        ctx.beginPath();
+        ctx.arc(px, py, isSelected ? 9 : 6, 0, Math.PI * 2);
+        ctx.fillStyle = getMarkerColor(dev);
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+
+        ctx.fillStyle = '#e2e8f0';
+        ctx.font = '11px JetBrains Mono, monospace';
+        ctx.fillText(String(dev.label || dev.imei), px + 10, py + 4);
+      });
+    }
+
+    function buildPopupNode(dev) {
+      const wrap = document.createElement('div');
+      wrap.style.minWidth = '210px';
+      wrap.style.fontSize = '12px';
+      wrap.style.lineHeight = '1.45';
+
+      const title = document.createElement('div');
+      title.style.fontWeight = '700';
+      title.style.fontSize = '13px';
+      title.style.color = '#ffffff';
+      title.style.marginBottom = '4px';
+      title.textContent = `${dev.label} (${dev.model})`;
+
+      const addLine = (label, value, accentColor = '#e2e8f0') => {
+        const line = document.createElement('div');
+        const lbl = document.createElement('span');
+        lbl.style.color = '#94a3b8';
+        lbl.textContent = `${label}: `;
+        const val = document.createElement('span');
+        val.style.color = accentColor;
+        val.style.fontWeight = '600';
+        val.textContent = value;
+        line.appendChild(lbl);
+        line.appendChild(val);
+        wrap.appendChild(line);
+      };
+
+      wrap.appendChild(title);
+      addLine('IMEI', dev.imei, '#f8fafc');
+      addLine('Protocol', `${dev.manufacturer} · ${dev.protocol_code}`, '#38bdf8');
+      addLine('Speed / Heading', `${safeNumber(dev.speed_kph).toFixed(1)} km/h · ${Math.round(safeNumber(dev.heading_deg))}°`);
+      addLine('Ignition', dev.ignition ? 'ON' : 'OFF', dev.ignition ? '#34d399' : '#94a3b8');
+      addLine('Battery', `${safeNumber(dev.battery_pct)}%`);
+
+      const tsDiv = document.createElement('div');
+      tsDiv.style.marginTop = '4px';
+      tsDiv.style.fontSize = '10px';
+      tsDiv.style.color = '#64748b';
+      tsDiv.style.fontFamily = 'monospace';
+      tsDiv.textContent = formatUtcShort(dev.recorded_at);
+      wrap.appendChild(tsDiv);
+
+      return wrap;
+    }
+
+    function syncMapLayers(recenterToOrg = false) {
+      if (!leafletReady || !mapInstance) {
+        drawFallbackCanvas();
+        return;
+      }
+
+      const org = getActiveOrg();
+      if (recenterToOrg && Array.isArray(org.center)) {
+        mapInstance.setView(org.center, safeNumber(org.zoom, 13));
+      }
+
+      geofenceLayers.forEach((layer) => {
+        try {
+          mapInstance.removeLayer(layer);
+        } catch (_err) {
+          // Ignore layer removal race
+        }
+      });
+      geofenceLayers = [];
+
+      if (state.showGeofences) {
+        getOrgGeofences()
+          .filter((g) => g.is_active)
+          .forEach((gf) => {
+            const rings = extractGeofenceLatLngRings(gf);
+            if (!rings.length) return;
+            const poly = L.polygon(rings, {
+              color: '#22d3ee',
+              weight: 2,
+              fillColor: '#06b6d4',
+              fillOpacity: 0.14,
+              dashArray: '5, 5',
+            }).addTo(mapInstance);
+
+            const tip = document.createElement('div');
+            const strong = document.createElement('strong');
+            strong.textContent = gf.name;
+            const br = document.createElement('br');
+            const desc = document.createElement('span');
+            desc.style.fontSize = '11px';
+            desc.style.color = '#cbd5e1';
+            desc.textContent = gf.description || '';
+            tip.appendChild(strong);
+            tip.appendChild(br);
+            tip.appendChild(desc);
+
+            poly.bindTooltip(tip, { sticky: true });
+            geofenceLayers.push(poly);
+          });
+      }
+
+      const orgDevices = getOrgDevices().filter((d) => isValidLatLon(d.latitude, d.longitude));
+      const activeIds = new Set(orgDevices.map((d) => d.device_id));
+
+      for (const [id, marker] of markerLayers.entries()) {
+        if (!activeIds.has(id)) {
+          try {
+            mapInstance.removeLayer(marker);
+          } catch (_err) {
+            // Ignore
+          }
+          markerLayers.delete(id);
+        }
+      }
+
+      orgDevices.forEach((dev) => {
+        const isSelected = dev.device_id === state.selectedDeviceId;
+        const color = getMarkerColor(dev);
+        const heading = safeNumber(dev.heading_deg);
+        const showHeading = Boolean(dev.ignition) && safeNumber(dev.speed_kph) > 1;
+
+        const icon = L.divIcon({
+          className: '',
+          iconSize: [28, 28],
+          iconAnchor: [14, 14],
+          html: `
+            <div class="custom-marker-wrap">
+              ${showHeading ? `<div class="custom-marker-heading" style="transform: rotate(${heading}deg);"></div>` : ''}
+              <div class="custom-marker-pin ${isSelected ? 'selected' : ''}" style="background:${color};">
+                <span style="width:6px;height:6px;border-radius:9999px;background:#070b12;"></span>
+              </div>
+            </div>
+          `,
+        });
+
+        const popupContent = buildPopupNode(dev);
+        if (markerLayers.has(dev.device_id)) {
+          const m = markerLayers.get(dev.device_id);
+          m.setLatLng([dev.latitude, dev.longitude]);
+          m.setIcon(icon);
+          m.setPopupContent(popupContent);
+        } else {
+          const m = L.marker([dev.latitude, dev.longitude], { icon }).addTo(mapInstance);
+          m.bindPopup(popupContent);
+          m.on('click', () => {
+            selectDevice(dev.device_id, false);
+          });
+          markerLayers.set(dev.device_id, m);
+        }
+      });
+
+      syncTripTrailLayer();
+      updateViewportBbox();
+    }
+
+    function syncTripTrailLayer() {
+      if (!leafletReady || !mapInstance) return;
+      if (trailPolyline) {
+        try {
+          mapInstance.removeLayer(trailPolyline);
+        } catch (_err) {
+          // Ignore
+        }
+        trailPolyline = null;
+      }
+      if (scrubMarker) {
+        try {
+          mapInstance.removeLayer(scrubMarker);
+        } catch (_err) {
+          // Ignore
+        }
+        scrubMarker = null;
+      }
+
+      if (!state.selectedDeviceId) return;
+      const pts = getFilteredTripPoints(state.selectedDeviceId).filter((p) =>
+        isValidLatLon(p.latitude, p.longitude)
+      );
+
+      if (state.showTrail && pts.length >= 2) {
+        trailPolyline = L.polyline(
+          pts.map((p) => [p.latitude, p.longitude]),
+          { color: '#38bdf8', weight: 3.5, opacity: 0.88 }
+        ).addTo(mapInstance);
+      }
+
+      if (pts.length > 0) {
+        const idx = Math.min(
+          Math.max(0, state.scrubIndex === null ? pts.length - 1 : state.scrubIndex),
+          pts.length - 1
+        );
+        const activePt = pts[idx];
+        scrubMarker = L.circleMarker([activePt.latitude, activePt.longitude], {
+          radius: 7,
+          color: '#ffffff',
+          weight: 2,
+          fillColor: '#f59e0b',
+          fillOpacity: 0.95,
+        }).addTo(mapInstance);
+      }
+    }
+
+    function focusDeviceOnMap(deviceId) {
+      const dev = state.devices.find((d) => d.device_id === deviceId);
+      if (!dev || !isValidLatLon(dev.latitude, dev.longitude)) return;
+      if (leafletReady && mapInstance) {
+        mapInstance.setView([dev.latitude, dev.longitude], Math.max(mapInstance.getZoom(), 14), {
+          animate: true,
+        });
+        const m = markerLayers.get(dev.device_id);
+        if (m) m.openPopup();
+      } else {
+        drawFallbackCanvas();
+      }
+    }
+
+    // =========================================================================
+    // Rendering Functions
+    // =========================================================================
+    function renderAll(recenterMap = false) {
+      renderOrgSelector();
+      renderKpis();
+      renderDeviceList();
+      renderTripInspector();
+      renderOpenAlerts();
+      renderActivityLog();
+      renderStreamStatus();
+      syncMapLayers(recenterMap);
+    }
+
+    function renderOrgSelector() {
+      const sel = document.getElementById('org-selector');
+      sel.innerHTML = ORGANIZATIONS.map(
+        (o) =>
+          `<option value="${escapeHtml(o.organization_id)}" ${
+            o.organization_id === state.activeOrgId ? 'selected' : ''
+          }>${escapeHtml(o.name)}</option>`
+      ).join('');
+    }
+
+    function renderKpis() {
+      const devs = getOrgDevices();
+      const movingOrIgn = devs.filter((d) => Boolean(d.ignition)).length;
+      const openAlerts = getOrgOpenAlerts().length;
+      const activeFences = getOrgGeofences().filter((g) => Boolean(g.is_active)).length;
+
+      document.getElementById('kpi-total-devices').textContent = String(devs.length);
+      document.getElementById('kpi-moving-devices').textContent = String(movingOrIgn);
+      document.getElementById('kpi-open-alerts').textContent = String(openAlerts);
+      document.getElementById('kpi-active-fences').textContent = String(activeFences);
+    }
+
+    function getFilteredDevices() {
+      const query = document.getElementById('device-search-input').value.trim().toLowerCase();
+      const protoFilter = document.getElementById('protocol-filter').value;
+      const ignFilter = document.getElementById('ignition-filter').value;
+      const bbox = state.bboxSync ? state.viewportBbox : null;
+
+      return getOrgDevices().filter((d) => {
+        if (protoFilter !== 'ALL' && d.manufacturer !== protoFilter) return false;
+        if (ignFilter === 'ON' && !d.ignition) return false;
+        if (ignFilter === 'OFF' && d.ignition) return false;
+        if (bbox && isValidLatLon(d.latitude, d.longitude)) {
+          const insideLon = d.longitude >= bbox.minLon && d.longitude <= bbox.maxLon;
+          const insideLat = d.latitude >= bbox.minLat && d.latitude <= bbox.maxLat;
+          if (!insideLon || !insideLat) return false;
+        }
+        if (query) {
+          const hay = `${d.label || ''} ${d.imei || ''} ${d.manufacturer || ''} ${d.model || ''} ${d.protocol_code || ''}`.toLowerCase();
+          if (!hay.includes(query)) return false;
+        }
+        return true;
+      });
+    }
+
+    function renderDeviceList() {
+      const listEl = document.getElementById('device-list');
+      const filtered = getFilteredDevices();
+      document.getElementById('filtered-devices-count').textContent = String(filtered.length);
+
+      if (!filtered.length) {
+        listEl.innerHTML = `<div class="text-center py-8 text-xs text-slate-500">No trackers match the current filter.</div>`;
+        return;
+      }
+
+      listEl.innerHTML = filtered
+        .map((dev) => {
+          const selected = dev.device_id === state.selectedDeviceId;
+          const color = getMarkerColor(dev);
+          const speed = safeNumber(dev.speed_kph);
+          const bat = safeNumber(dev.battery_pct);
+
+          return `
+            <div
+              data-device-id="${escapeHtml(dev.device_id)}"
+              class="device-row w-full text-left p-3 rounded-xl border transition ${
+                selected
+                  ? 'bg-slateops-800 border-sky-500/60 shadow-sm'
+                  : 'bg-slateops-950/65 hover:bg-slateops-850 border-slateops-800'
+              }"
+            >
+              <div class="flex items-start justify-between gap-2">
+                <button type="button" data-select-device="${escapeHtml(dev.device_id)}" class="select-device-btn min-w-0 flex-1 text-left cursor-pointer">
+                  <div class="flex items-center gap-2">
+                    <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${color}"></span>
+                    <span class="font-semibold text-xs sm:text-sm text-white truncate">${escapeHtml(dev.label || dev.imei)}</span>
+                  </div>
+                  <p class="text-[11px] font-mono-tabular text-slate-400 mt-0.5 truncate">IMEI ${escapeHtml(dev.imei)} · ${escapeHtml(dev.status || 'active')}</p>
+                </button>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <span class="text-[11px] font-mono-tabular font-semibold px-2 py-0.5 rounded-md ${
+                    speed > 85
+                      ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                      : dev.ignition
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/25'
+                      : 'bg-slate-800 text-slate-400 border border-slate-700'
+                  }">
+                    ${speed.toFixed(0)} km/h
+                  </span>
+                  <button
+                    type="button"
+                    data-remove-device="${escapeHtml(dev.device_id)}"
+                    title="Remove or retire device"
+                    aria-label="Remove or retire ${escapeHtml(dev.label || dev.imei)}"
+                    class="remove-device-trigger px-2 py-0.5 rounded-md text-[11px] font-medium bg-rose-500/10 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 transition cursor-pointer"
+                  >
+                    Remove
+                  </button>
+                </div>
+              </div>
+
+              <div class="mt-2 pt-2 border-t border-slateops-800/90 flex items-center justify-between text-[11px] text-slate-400">
+                <span class="font-mono-tabular text-sky-300/90 truncate">${escapeHtml(dev.manufacturer)} · ${escapeHtml(dev.model)}</span>
+                <span class="font-mono-tabular shrink-0">${formatRelTime(dev.recorded_at)} · ${bat}%</span>
+              </div>
+
+              ${
+                selected
+                  ? `
+                <div class="mt-2 pt-2 border-t border-slateops-750 flex items-center justify-between gap-2 text-[11px]">
+                  <span class="font-mono-tabular text-slate-300 truncate">${safeNumber(dev.latitude).toFixed(4)}, ${safeNumber(dev.longitude).toFixed(4)}</span>
+                  <button
+                    type="button"
+                    data-remove-device="${escapeHtml(dev.device_id)}"
+                    class="remove-device-trigger px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/40 transition cursor-pointer"
+                  >
+                    Remove / Retire Selected
+                  </button>
+                </div>
+              `
+                  : ''
+              }
+            </div>
+          `;
+        })
+        .join('');
+
+      listEl.querySelectorAll('.select-device-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const id = btn.getAttribute('data-select-device');
+          if (id) selectDevice(id, true);
+        });
+      });
+
+      listEl.querySelectorAll('.remove-device-trigger').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          const id = btn.getAttribute('data-remove-device');
+          if (id) openRemoveDeviceModal(id);
+        });
+      });
+    }
+
+    function selectDevice(deviceId, panMap = true) {
+      stopTripPlayback();
+      state.selectedDeviceId = deviceId;
+      state.scrubIndex = null;
+      if (!state.demoMode && state.apiConnected) {
+        fetchTripHistoryForSelected().then(() => {
+          renderDeviceList();
+          renderTripInspector();
+          syncMapLayers(false);
+        });
+      }
+      renderDeviceList();
+      renderTripInspector();
+      syncMapLayers(false);
+      if (panMap) {
+        focusDeviceOnMap(deviceId);
+      }
+    }
+
+    function getFilteredTripPoints(deviceId) {
+      if (!deviceId) return [];
+      const rawPts = Array.isArray(state.positionsByDevice[deviceId])
+        ? state.positionsByDevice[deviceId]
+        : [];
+      const cutoffMs = Date.now() - safeNumber(state.tripHours, 24) * 3600 * 1000;
+      const validPts = rawPts.filter(
+        (p) => p && isValidLatLon(safeNumber(p.latitude), safeNumber(p.longitude))
+      );
+      const inWindow = validPts.filter((p) => {
+        const ts = new Date(p.recorded_at).getTime();
+        return Number.isNaN(ts) || ts >= cutoffMs;
+      });
+      return inWindow.length ? inWindow : validPts;
+    }
+
+    function renderTripInspector() {
+      const dev = state.devices.find((d) => d.device_id === state.selectedDeviceId);
+      const badgeEl = document.getElementById('trip-device-badge');
+      const tbody = document.getElementById('trip-points-tbody');
+      const scrubber = document.getElementById('trip-scrubber');
+      const scrubLabel = document.getElementById('trip-scrub-label');
+      const rangeEl = document.getElementById('trip-window-range');
+
+      if (!dev) {
+        badgeEl.textContent = 'None';
+        document.getElementById('trip-point-count').textContent = '0';
+        document.getElementById('trip-distance-km').textContent = '0.000 km';
+        document.getElementById('trip-max-speed').textContent = '0.0 km/h';
+        rangeEl.textContent = '—';
+        scrubber.max = '0';
+        scrubber.value = '0';
+        scrubLabel.textContent = '0 / 0';
+        tbody.innerHTML = `<tr><td colspan="5" class="py-6 text-center text-slate-500">No tracker selected.</td></tr>`;
+        return;
+      }
+
+      badgeEl.textContent = `${dev.label || dev.imei} (${dev.imei})`;
+      const pts = getFilteredTripPoints(dev.device_id);
+
+      let distKm = 0;
+      let maxSpeed = 0;
+      for (let i = 0; i < pts.length; i++) {
+        const sp = safeNumber(pts[i].speed_kph);
+        if (sp > maxSpeed) maxSpeed = sp;
+        if (i > 0) {
+          distKm += haversineKm(
+            safeNumber(pts[i - 1].latitude),
+            safeNumber(pts[i - 1].longitude),
+            safeNumber(pts[i].latitude),
+            safeNumber(pts[i].longitude)
+          );
+        }
+      }
+
+      document.getElementById('trip-point-count').textContent = String(pts.length);
+      document.getElementById('trip-distance-km').textContent = `${distKm.toFixed(3)} km`;
+      document.getElementById('trip-max-speed').textContent = `${maxSpeed.toFixed(1)} km/h`;
+
+      if (pts.length === 0) {
+        rangeEl.textContent = 'No points';
+        scrubber.max = '0';
+        scrubber.value = '0';
+        scrubLabel.textContent = '0 / 0';
+        tbody.innerHTML = `<tr><td colspan="5" class="py-6 text-center text-slate-500">No recorded GPS positions in this window.</td></tr>`;
+        return;
+      }
+
+      const clampedIdx = Math.min(
+        Math.max(0, state.scrubIndex === null ? pts.length - 1 : state.scrubIndex),
+        pts.length - 1
+      );
+      state.scrubIndex = clampedIdx;
+      scrubber.max = String(Math.max(0, pts.length - 1));
+      scrubber.value = String(clampedIdx);
+      scrubLabel.textContent = `${clampedIdx + 1} / ${pts.length}`;
+
+      const firstTime = formatUtcShort(pts[0].recorded_at).slice(11, 19);
+      const lastTime = formatUtcShort(pts[pts.length - 1].recorded_at).slice(11, 19);
+      rangeEl.textContent = `${firstTime} → ${lastTime}Z`;
+
+      tbody.innerHTML = [...pts]
+        .reverse()
+        .map((p, revIdx) => {
+          const actualIdx = pts.length - 1 - revIdx;
+          const isScrubbed = actualIdx === clampedIdx;
+          const sp = safeNumber(p.speed_kph);
+          return `
+            <tr data-scrub-idx="${actualIdx}" class="trip-row cursor-pointer transition ${
+              isScrubbed ? 'bg-amber-500/15 text-amber-200' : 'hover:bg-slateops-850/70'
+            }">
+              <td class="py-2 px-3 text-slate-300 whitespace-nowrap">${formatUtcShort(p.recorded_at)}</td>
+              <td class="py-2 px-3 text-cyan-300 whitespace-nowrap">${safeNumber(p.latitude).toFixed(5)}, ${safeNumber(p.longitude).toFixed(5)}</td>
+              <td class="py-2 px-3 ${sp > 85 ? 'text-rose-400 font-semibold' : 'text-slate-200'} whitespace-nowrap">${sp.toFixed(1)} km/h</td>
+              <td class="py-2 px-3 text-slate-400 whitespace-nowrap">${Math.round(safeNumber(p.heading_deg))}°</td>
+              <td class="py-2 px-3 whitespace-nowrap">${p.ignition ? '<span class="text-emerald-400">ON</span>' : '<span class="text-slate-500">OFF</span>'}</td>
+            </tr>
+          `;
+        })
+        .join('');
+
+      tbody.querySelectorAll('.trip-row').forEach((tr) => {
+        tr.addEventListener('click', () => {
+          const idx = safeNumber(tr.getAttribute('data-scrub-idx'), 0);
+          state.scrubIndex = idx;
+          renderTripInspector();
+          syncTripTrailLayer();
+        });
+      });
+    }
+
+    function stopTripPlayback() {
+      if (state.playbackTimer) {
+        clearInterval(state.playbackTimer);
+        state.playbackTimer = null;
+      }
+      const btn = document.getElementById('trip-playback-btn');
+      if (btn) btn.textContent = 'Play';
+    }
+
+    function toggleTripPlayback() {
+      if (state.playbackTimer) {
+        stopTripPlayback();
+        return;
+      }
+      const pts = getFilteredTripPoints(state.selectedDeviceId);
+      if (pts.length < 2) {
+        showToast('Playback Unavailable', 'Need at least 2 trip points to play.', 'info');
+        return;
+      }
+      if (state.scrubIndex === null || state.scrubIndex >= pts.length - 1) {
+        state.scrubIndex = 0;
+      }
+      const btn = document.getElementById('trip-playback-btn');
+      if (btn) btn.textContent = 'Stop';
+
+      state.playbackTimer = setInterval(() => {
+        const currentPts = getFilteredTripPoints(state.selectedDeviceId);
+        if (!currentPts.length) {
+          stopTripPlayback();
+          return;
+        }
+        const nextIdx = (state.scrubIndex ?? 0) + 1;
+        if (nextIdx >= currentPts.length) {
+          stopTripPlayback();
+          return;
+        }
+        state.scrubIndex = nextIdx;
+        renderTripInspector();
+        syncTripTrailLayer();
+      }, 650);
+    }
+
+    function renderOpenAlerts() {
+      const typeFilter = document.getElementById('alert-type-filter').value;
+      const listEl = document.getElementById('open-alerts-list');
+      const allOrgOpen = getOrgOpenAlerts();
+      const filtered = allOrgOpen.filter((a) =>
+        typeFilter === 'ALL' ? true : a.alert_type === typeFilter
+      );
+
+      document.getElementById('open-alerts-badge').textContent = String(allOrgOpen.length);
+      renderKpis();
+
+      if (!filtered.length) {
+        listEl.innerHTML = `<div class="text-center py-8 px-3 rounded-xl border border-dashed border-slateops-750 text-xs text-slate-400">No open alerts for this tenant &amp; filter.</div>`;
+        return;
+      }
+
+      listEl.innerHTML = filtered
+        .map((al) => {
+          const dev = state.devices.find((d) => d.device_id === al.device_id);
+          const sevClass =
+            al.severity === 'critical'
+              ? 'bg-rose-500/15 text-rose-300 border-rose-500/35'
+              : al.severity === 'warning'
+              ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+              : 'bg-sky-500/15 text-sky-300 border-sky-500/35';
+
+          const detailsObj = typeof al.details === 'object' && al.details !== null ? al.details : {};
+          const detailPairs = Object.entries(detailsObj)
+            .map(
+              ([k, v]) =>
+                `<span class="text-slate-400">${escapeHtml(k)}:</span> <span class="text-slate-200">${escapeHtml(String(v))}</span>`
+            )
+            .join(' · ');
+
+          const coordText =
+            al.latitude !== null &&
+            al.longitude !== null &&
+            isValidLatLon(safeNumber(al.latitude), safeNumber(al.longitude))
+              ? `${safeNumber(al.latitude).toFixed(4)}, ${safeNumber(al.longitude).toFixed(4)}`
+              : 'No coords';
+
+          return `
+            <div class="p-3 rounded-xl bg-slateops-950/80 border border-slateops-750 space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[11px] font-mono-tabular font-semibold px-2 py-0.5 rounded-md border ${sevClass}">
+                  ${escapeHtml(al.alert_type)} · ${escapeHtml(al.severity)}
+                </span>
+                <span class="text-[10px] font-mono-tabular text-slate-400">${formatRelTime(al.triggered_at)}</span>
+              </div>
+
+              <div>
+                <p class="text-xs font-semibold text-white truncate">${escapeHtml(dev ? dev.label : al.device_id)}</p>
+                <p class="text-[10px] font-mono-tabular text-cyan-300/90 mt-0.5">${escapeHtml(coordText)}</p>
+                ${detailPairs ? `<p class="text-[11px] font-mono-tabular mt-1 leading-relaxed break-words">${detailPairs}</p>` : ''}
+              </div>
+
+              <div class="pt-1 flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  data-focus-device="${escapeHtml(al.device_id)}"
+                  class="focus-alert-dev-btn text-[11px] text-sky-300 hover:text-sky-200 underline cursor-pointer"
+                >
+                  Locate
+                </button>
+                <button
+                  type="button"
+                  data-ack-alert-id="${escapeHtml(al.alert_id)}"
+                  class="ack-alert-btn px-3 py-1 rounded-lg text-xs font-semibold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/35 transition cursor-pointer"
+                >
+                  Acknowledge
+                </button>
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+
+      listEl.querySelectorAll('.ack-alert-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const alertId = safeNumber(btn.getAttribute('data-ack-alert-id'), -1);
+          if (alertId >= 0) acknowledgeAlert(alertId);
+        });
+      });
+
+      listEl.querySelectorAll('.focus-alert-dev-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const devId = btn.getAttribute('data-focus-device');
+          if (devId) selectDevice(devId, true);
+        });
+      });
+    }
+
+    async function acknowledgeAlert(alertId) {
+      const operatorInput = document.getElementById('operator-name-input');
+      const operator = (operatorInput && operatorInput.value.trim()) || 'Ops Dispatcher';
+      const alertObj = state.alerts.find((a) => a.alert_id === alertId && a.organization_id === state.activeOrgId);
+      if (!alertObj || alertObj.status !== 'open') return;
+
+      if (!state.demoMode && state.apiConnected) {
+        const url =
+          `${state.apiBaseUrl}/alerts/${encodeURIComponent(alertId)}/acknowledge` +
+          `?organization_id=${encodeURIComponent(state.activeOrgId)}`;
+        const resp = await fetchJsonSafe(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ acknowledged_by: operator }),
+        });
+        if (!resp || !resp.ok) {
+          showToast('Acknowledge Failed', 'Could not reach backend API.', 'danger');
+          return;
+        }
+      }
+
+      alertObj.status = 'acknowledged';
+      alertObj.acknowledged_at = new Date().toISOString();
+      alertObj.acknowledged_by = operator;
+
+      const stillOpenForDev = state.alerts.some(
+        (a) => a.device_id === alertObj.device_id && a.status === 'open'
+      );
+      const dev = state.devices.find((d) => d.device_id === alertObj.device_id);
+      if (dev && !stillOpenForDev) {
+        dev.alert_flag = false;
+      }
+
+      appendLog(`ACK #${alertId} (${alertObj.alert_type}) by ${operator}`);
+      showToast('Alert Acknowledged', `Alert #${alertId} acknowledged by ${operator}.`, 'success');
+      renderOpenAlerts();
+      renderDeviceList();
+      syncMapLayers(false);
+    }
+
+    function renderActivityLog() {
+      const logEl = document.getElementById('audit-activity-log');
+      logEl.innerHTML = state.activityLog
+        .map(
+          (item) =>
+            `<div class="truncate"><span class="text-slate-500">[${escapeHtml(item.ts)}]</span> ${escapeHtml(item.text)}</div>`
+        )
+        .join('');
+    }
+
+    function renderStreamStatus() {
+      const dot = document.getElementById('sse-dot');
+      const statusText = document.getElementById('sse-status-text');
+      const countEl = document.getElementById('sse-event-count');
+      const pauseBtn = document.getElementById('toggle-stream-btn');
+      const modeBtn = document.getElementById('toggle-demo-mode-btn');
+
+      countEl.textContent = String(state.eventCount);
+      modeBtn.textContent = state.demoMode ? 'Sim: ON' : 'Live API';
+
+      if (state.streamPaused) {
+        dot.className = 'w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0';
+        statusText.className = 'text-xs font-medium text-amber-300';
+        statusText.textContent = 'Stream Paused';
+        pauseBtn.textContent = 'Resume';
+      } else if (!state.demoMode && state.apiConnected) {
+        dot.className = 'w-2.5 h-2.5 rounded-full bg-sky-400 live-pulse shrink-0';
+        statusText.className = 'text-xs font-medium text-sky-300';
+        statusText.textContent = 'Live SSE';
+        pauseBtn.textContent = 'Pause';
+      } else {
+        dot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-400 live-pulse shrink-0';
+        statusText.className = 'text-xs font-medium text-emerald-300';
+        statusText.textContent = 'Sim Stream';
+        pauseBtn.textContent = 'Pause';
+      }
+    }
+
+    // =========================================================================
+    // Simulation & Alert Triggers
+    // =========================================================================
+    function simulatePositionUpdate(targetDeviceId = null) {
+      const orgDevices = getOrgDevices();
+      if (!orgDevices.length) return;
+
+      const dev = targetDeviceId
+        ? orgDevices.find((d) => d.device_id === targetDeviceId) || orgDevices[0]
+        : orgDevices[Math.floor(Math.random() * orgDevices.length)];
+
+      if (!dev || !isValidLatLon(dev.latitude, dev.longitude)) return;
+
+      const rad = (safeNumber(dev.heading_deg, 45) * Math.PI) / 180;
+      const stepDeg = 0.0012;
+      const newLat = Number(
+        Math.max(-89.9, Math.min(89.9, dev.latitude + Math.cos(rad) * stepDeg + (Math.random() - 0.5) * 0.0004)).toFixed(6)
+      );
+      const newLon = Number(
+        Math.max(-179.9, Math.min(179.9, dev.longitude + Math.sin(rad) * stepDeg + (Math.random() - 0.5) * 0.0004)).toFixed(6)
+      );
+      const newSpeed = dev.ignition
+        ? Number(Math.max(5, Math.min(108, safeNumber(dev.speed_kph) + (Math.random() - 0.45) * 14)).toFixed(1))
+        : 0.0;
+      const newHeading = Number(((safeNumber(dev.heading_deg) + (Math.random() - 0.5) * 26 + 360) % 360).toFixed(0));
+      const nowIso = new Date().toISOString();
+
+      dev.ignition = true;
+      dev.latitude = newLat;
+      dev.longitude = newLon;
+      dev.speed_kph = newSpeed;
+      dev.heading_deg = newHeading;
+      dev.recorded_at = nowIso;
+      dev.received_at = nowIso;
+
+      if (!Array.isArray(state.positionsByDevice[dev.device_id])) {
+        state.positionsByDevice[dev.device_id] = [];
+      }
+      const hist = state.positionsByDevice[dev.device_id];
+      const prevOdo = hist.length ? safeNumber(hist[hist.length - 1].odometer_km, 1000) : 1000;
+      hist.push({
+        position_id: state.nextPositionId++,
+        recorded_at: nowIso,
+        latitude: newLat,
+        longitude: newLon,
+        speed_kph: newSpeed,
+        heading_deg: newHeading,
+        altitude_m: 22,
+        ignition: true,
+        odometer_km: Number((prevOdo + 0.2).toFixed(1)),
+        is_valid_fix: true,
+      });
+      if (hist.length > 60) hist.shift();
+      if (dev.device_id === state.selectedDeviceId) {
+        state.scrubIndex = hist.length - 1;
+      }
+
+      state.eventCount += 1;
+      appendLog(`Position: ${dev.label} (${newSpeed.toFixed(1)} km/h)`);
+
+      renderKpis();
+      renderDeviceList();
+      renderStreamStatus();
+      if (dev.device_id === state.selectedDeviceId) {
+        renderTripInspector();
+      }
+      syncMapLayers(false);
+    }
+
+    function triggerSimulatedAlert() {
+      const orgDevices = getOrgDevices();
+      const orgFences = getOrgGeofences();
+      if (!orgDevices.length) return;
+
+      const dev = orgDevices.find((d) => d.device_id === state.selectedDeviceId) || orgDevices[0];
+      const useOverspeed = Math.random() >= 0.45 || !orgFences.length;
+      const nowIso = new Date().toISOString();
+      const alertId = state.nextAlertId++;
+
+      if (useOverspeed) {
+        const overspeedVal = Number((94 + Math.random() * 20).toFixed(1));
+        dev.speed_kph = overspeedVal;
+        dev.ignition = true;
+        dev.alert_flag = true;
+        dev.recorded_at = nowIso;
+
+        state.alerts.unshift({
+          alert_id: alertId,
+          organization_id: state.activeOrgId,
+          rule_id: 'rule-os-100',
+          device_id: dev.device_id,
+          geofence_id: null,
+          alert_type: 'overspeed',
+          severity: 'warning',
+          status: 'open',
+          triggered_at: nowIso,
+          latitude: dev.latitude,
+          longitude: dev.longitude,
+          details: { speed_kph: overspeedVal, max_speed_kph: 85 },
+        });
+        state.eventCount += 1;
+        appendLog(`Alert #${alertId}: overspeed ${overspeedVal} km/h on ${dev.label}`);
+        showToast('Overspeed Alert', `${dev.label} at ${overspeedVal} km/h`, 'warning');
+      } else {
+        const fence = orgFences[0];
+        const transitionType = Math.random() >= 0.5 ? 'geofence_enter' : 'geofence_exit';
+        dev.alert_flag = true;
+        dev.recorded_at = nowIso;
+
+        state.alerts.unshift({
+          alert_id: alertId,
+          organization_id: state.activeOrgId,
+          rule_id: 'rule-gf-enter-1',
+          device_id: dev.device_id,
+          geofence_id: fence.geofence_id,
+          alert_type: transitionType,
+          severity: 'info',
+          status: 'open',
+          triggered_at: nowIso,
+          latitude: dev.latitude,
+          longitude: dev.longitude,
+          details: { geofence_name: fence.name, transition: transitionType },
+        });
+        state.eventCount += 1;
+        appendLog(`Alert #${alertId}: ${transitionType} (${fence.name})`);
+        showToast('Geofence Alert', `${dev.label} → ${transitionType}`, 'info');
+      }
+
+      renderDeviceList();
+      renderOpenAlerts();
+      renderStreamStatus();
+      syncMapLayers(false);
+    }
+
+    // =========================================================================
+    // Geofences & Alert Rules Drawer
+    // =========================================================================
+    function openRulesDrawer() {
+      const org = getActiveOrg();
+      document.getElementById('drawer-org-subtitle').textContent = `Tenant: ${org.name}`;
+      renderDrawerGeofences();
+      renderDrawerRules();
+      populateGeofenceSelect();
+      syncRuleFormFields();
+      document.getElementById('rules-drawer-backdrop').classList.remove('hidden');
+    }
+
+    function closeRulesDrawer() {
+      document.getElementById('rules-drawer-backdrop').classList.add('hidden');
+    }
+
+    function renderDrawerGeofences() {
+      const container = document.getElementById('drawer-geofences-list');
+      const fences = getOrgGeofences();
+      if (!fences.length) {
+        container.innerHTML = `<p class="text-xs text-slate-500">No geofences for this tenant.</p>`;
+        return;
+      }
+
+      container.innerHTML = fences
+        .map((gf) => {
+          const rings = extractGeofenceLatLngRings(gf);
+          const vCount = rings.length ? rings[0].length : 0;
+          return `
+            <div class="p-3 rounded-xl bg-slateops-950 border border-slateops-750 flex items-center justify-between gap-3">
+              <div class="min-w-0">
+                <p class="text-xs font-semibold text-white truncate">${escapeHtml(gf.name)}</p>
+                <p class="text-[11px] text-slate-400 truncate">${escapeHtml(gf.description || '')}</p>
+                <p class="text-[10px] font-mono-tabular text-cyan-300 mt-0.5">vertices: ${vCount} · SRID 4326</p>
+              </div>
+              <button
+                type="button"
+                data-toggle-gf="${escapeHtml(gf.geofence_id)}"
+                class="toggle-gf-btn px-2.5 py-1 rounded-lg text-[11px] font-mono-tabular font-semibold border cursor-pointer ${
+                  gf.is_active
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                    : 'bg-slate-800 text-slate-400 border-slate-700'
+                }"
+              >
+                ${gf.is_active ? 'ACTIVE' : 'DISABLED'}
+              </button>
+            </div>
+          `;
+        })
+        .join('');
+
+      container.querySelectorAll('.toggle-gf-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const gfId = btn.getAttribute('data-toggle-gf');
+          const gf = state.geofences.find((g) => g.geofence_id === gfId);
+          if (!gf) return;
+          gf.is_active = !gf.is_active;
+          renderDrawerGeofences();
+          populateGeofenceSelect();
+          renderKpis();
+          syncMapLayers(false);
+          appendLog(`Geofence "${gf.name}" ${gf.is_active ? 'enabled' : 'disabled'}`);
+        });
+      });
+    }
+
+    function renderDrawerRules() {
+      const container = document.getElementById('drawer-rules-list');
+      const rules = getOrgRules();
+      if (!rules.length) {
+        container.innerHTML = `<p class="text-xs text-slate-500">No alert rules defined yet.</p>`;
+        return;
+      }
+
+      container.innerHTML = rules
+        .map(
+          (r) => `
+            <div class="p-3 rounded-xl bg-slateops-950 border border-slateops-750 flex items-center justify-between gap-3">
+              <div class="min-w-0">
+                <div class="flex items-center gap-2">
+                  <span class="text-xs font-semibold text-white truncate">${escapeHtml(r.name)}</span>
+                  <span class="text-[10px] font-mono-tabular px-1.5 py-0.5 rounded bg-slateops-850 text-amber-300 border border-slateops-700">${escapeHtml(r.rule_type)}</span>
+                </div>
+                <p class="text-[11px] font-mono-tabular text-slate-400 mt-0.5 truncate">${escapeHtml(JSON.stringify(r.threshold_config || {}))}</p>
+              </div>
+              <button
+                type="button"
+                data-toggle-rule="${escapeHtml(r.rule_id)}"
+                class="toggle-rule-btn px-2.5 py-1 rounded-lg text-[11px] font-mono-tabular font-semibold border cursor-pointer ${
+                  r.is_active
+                    ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                    : 'bg-slate-800 text-slate-400 border-slate-700'
+                }"
+              >
+                ${r.is_active ? 'ON' : 'OFF'}
+              </button>
+            </div>
+          `
+        )
+        .join('');
+
+      container.querySelectorAll('.toggle-rule-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const ruleId = btn.getAttribute('data-toggle-rule');
+          const rule = state.alertRules.find((x) => x.rule_id === ruleId);
+          if (!rule) return;
+          rule.is_active = !rule.is_active;
+          renderDrawerRules();
+          appendLog(`Rule "${rule.name}" toggled ${rule.is_active ? 'ON' : 'OFF'}`);
+        });
+      });
+    }
+
+    function populateGeofenceSelect() {
+      const sel = document.getElementById('new-rule-geofence');
+      const fences = getOrgGeofences();
+      sel.innerHTML = fences.length
+        ? fences
+            .map((g) => `<option value="${escapeHtml(g.geofence_id)}">${escapeHtml(g.name)}</option>`)
+            .join('')
+        : `<option value="">No geofences available</option>`;
+    }
+
+    function syncRuleFormFields() {
+      const typeVal = document.getElementById('new-rule-type').value;
+      document.getElementById('threshold-speed-group').classList.toggle('hidden', typeVal !== 'overspeed');
+      document.getElementById('threshold-offline-group').classList.toggle('hidden', typeVal !== 'offline_timeout');
+      document.getElementById('threshold-geofence-group').classList.toggle(
+        'hidden',
+        typeVal !== 'geofence_enter' && typeVal !== 'geofence_exit'
+      );
+    }
+
+    // =========================================================================
+    // Add Device Modal & Submission Logic
+    // =========================================================================
+    function setAddDeviceError(message = '') {
+      const banner = document.getElementById('add-device-error-banner');
+      if (!banner) return;
+      if (!message) {
+        banner.textContent = '';
+        banner.classList.add('hidden');
+        return;
+      }
+      banner.textContent = String(message);
+      banner.classList.remove('hidden');
+    }
+
+    function syncManufacturerDefaults() {
+      const mfrSelect = document.getElementById('new-dev-manufacturer');
+      const customWrap = document.getElementById('new-dev-custom-mfr-wrap');
+      const modelInput = document.getElementById('new-dev-model');
+      const protoInput = document.getElementById('new-dev-protocol');
+      if (!mfrSelect || !customWrap || !modelInput || !protoInput) return;
+
+      const val = mfrSelect.value;
+      customWrap.classList.toggle('hidden', val !== 'CUSTOM');
+
+      if (val === 'Teltonika') {
+        modelInput.value = 'FMB920';
+        protoInput.value = 'teltonika_0x08';
+      } else if (val === 'Queclink') {
+        modelInput.value = 'GV300W';
+        protoInput.value = 'queclink_gtfri';
+      } else if (val === 'Concox') {
+        modelInput.value = 'GT06N';
+        protoInput.value = 'gt06_0x12';
+      }
+    }
+
+    function openAddDeviceModal() {
+      const org = getActiveOrg();
+      document.getElementById('add-device-org-subtitle').textContent = `Tenant: ${org.name} (${org.organization_id})`;
+      setAddDeviceError('');
+      syncManufacturerDefaults();
+      document.getElementById('add-device-modal-backdrop').classList.remove('hidden');
+      const imeiInput = document.getElementById('new-dev-imei');
+      if (imeiInput) imeiInput.focus();
+    }
+
+    function closeAddDeviceModal() {
+      setAddDeviceError('');
+      document.getElementById('add-device-modal-backdrop').classList.add('hidden');
+    }
+
+    function setRemoveDeviceError(message = '') {
+      const banner = document.getElementById('remove-device-error-banner');
+      if (!banner) return;
+      if (!message) {
+        banner.textContent = '';
+        banner.classList.add('hidden');
+        return;
+      }
+      banner.textContent = String(message);
+      banner.classList.remove('hidden');
+    }
+
+    function openRemoveDeviceModal(deviceId) {
+      const dev = state.devices.find(
+        (d) => d.device_id === deviceId && d.organization_id === state.activeOrgId
+      );
+      if (!dev) {
+        showToast('Device Not Found', 'Device is not in the active organization.', 'warning');
+        return;
+      }
+      const org = getActiveOrg();
+      state.pendingRemoveDeviceId = dev.device_id;
+      setRemoveDeviceError('');
+
+      document.getElementById('remove-device-org-subtitle').textContent = `Tenant: ${org.name}`;
+      document.getElementById('rem-dev-label').textContent = String(dev.label || dev.imei);
+      document.getElementById('rem-dev-imei').textContent = String(dev.imei);
+      document.getElementById('rem-dev-hardware').textContent = `${dev.manufacturer} · ${dev.model} (${dev.protocol_code})`;
+      document.getElementById('rem-dev-status').textContent = String(dev.status || 'active');
+
+      const deleteRadio = document.querySelector('input[name="remove-device-action"][value="delete"]');
+      if (deleteRadio) deleteRadio.checked = true;
+
+      document.getElementById('remove-device-modal-backdrop').classList.remove('hidden');
+    }
+
+    function closeRemoveDeviceModal() {
+      state.pendingRemoveDeviceId = null;
+      setRemoveDeviceError('');
+      document.getElementById('remove-device-modal-backdrop').classList.add('hidden');
+    }
+
+    function applyLocalDeviceRemoval(dev, mode) {
+      const orgDevicesBefore = getOrgDevices();
+      if (mode === 'retire') {
+        dev.status = 'retired';
+        dev.ignition = false;
+        dev.speed_kph = 0.0;
+        dev.alert_flag = false;
+        state.alerts = state.alerts.filter(
+          (a) => !(a.device_id === dev.device_id && a.organization_id === state.activeOrgId)
+        );
+        appendLog(`Retired ${dev.label || dev.imei} (status=retired)`);
+      } else {
+        state.devices = state.devices.filter(
+          (d) => !(d.device_id === dev.device_id && d.organization_id === state.activeOrgId)
+        );
+        delete state.positionsByDevice[dev.device_id];
+        state.alerts = state.alerts.filter(
+          (a) => !(a.device_id === dev.device_id && a.organization_id === state.activeOrgId)
+        );
+
+        if (state.selectedDeviceId === dev.device_id) {
+          stopTripPlayback();
+          state.scrubIndex = null;
+          const remainingOrgDevs = getOrgDevices();
+          state.selectedDeviceId = remainingOrgDevs.length ? remainingOrgDevs[0].device_id : null;
+        }
+        appendLog(`Removed ${dev.label || dev.imei} (IMEI ${dev.imei}) from active fleet`);
+      }
+
+      if (leafletReady && mapInstance && markerLayers.has(dev.device_id) && mode === 'delete') {
+        try {
+          mapInstance.removeLayer(markerLayers.get(dev.device_id));
+        } catch (_err) {
+          // Ignore
+        }
+        markerLayers.delete(dev.device_id);
+      }
+
+      const org = getActiveOrg();
+      if (orgDevicesBefore.length === 1 && mode === 'delete' && leafletReady && mapInstance && Array.isArray(org.center)) {
+        mapInstance.setView(org.center, safeNumber(org.zoom, 13));
+      }
+    }
+
+    async function handleConfirmRemoveDevice() {
+      const devId = state.pendingRemoveDeviceId;
+      if (!devId) return;
+
+      const dev = state.devices.find(
+        (d) => d.device_id === devId && d.organization_id === state.activeOrgId
+      );
+      if (!dev) {
+        setRemoveDeviceError('Selected device no longer exists in active organization.');
+        return;
+      }
+
+      const selectedRadio = document.querySelector('input[name="remove-device-action"]:checked');
+      const mode = selectedRadio && selectedRadio.value === 'retire' ? 'retire' : 'delete';
+
+      const confirmBtn = document.getElementById('confirm-remove-device-btn');
+      if (confirmBtn) confirmBtn.disabled = true;
+      setRemoveDeviceError('');
+
+      let serverApplied = false;
+      try {
+        const base = normalizeBaseUrl(document.getElementById('api-url-input').value);
+        if (!state.demoMode && base) {
+          const encodedId = encodeURIComponent(dev.device_id);
+          const encodedOrg = encodeURIComponent(state.activeOrgId);
+          const url = `${base}/devices/${encodedId}?organization_id=${encodedOrg}`;
+          const resp =
+            mode === 'retire'
+              ? await fetchJsonSafe(url, {
+                  method: 'PATCH',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ status: 'retired', ignition: false, speed_kph: 0.0 }),
+                })
+              : await fetchJsonSafe(url, { method: 'DELETE' });
+
+          if (resp && resp.ok) {
+            serverApplied = true;
+          } else if (resp && resp.status === 403) {
+            setRemoveDeviceError('Forbidden: device does not belong to active organization.');
+            return;
+          } else if (resp && resp.status >= 400 && resp.status !== 404) {
+            const detail = resp.data && resp.data.detail ? String(resp.data.detail) : `HTTP ${resp.status}`;
+            setRemoveDeviceError(`Backend error: ${detail}`);
+            return;
+          } else if (!resp) {
+            state.apiConnected = false;
+            state.demoMode = true;
+            renderStreamStatus();
+          }
+        }
+
+        applyLocalDeviceRemoval(dev, mode);
+        renderAll(false);
+        closeRemoveDeviceModal();
+
+        const verb = mode === 'retire' ? 'Retired' : 'Removed';
+        const scopeNote = serverApplied ? 'on server & UI' : 'locally (simulated/offline fallback)';
+        showToast(`Device ${verb}`, `${dev.label || dev.imei} ${verb.toLowerCase()} ${scopeNote}.`, 'success');
+      } finally {
+        if (confirmBtn) confirmBtn.disabled = false;
+      }
+    }
+
+    function hasDuplicateImei(imei) {
+      const normalized = String(imei || '').trim().toLowerCase();
+      return state.devices.some((d) => String(d.imei || '').trim().toLowerCase() === normalized);
+    }
+
+    function addDeviceToLocalState(payload, lat, lon, serverRecord = null) {
+      const org = getActiveOrg();
+      const nowIso = new Date().toISOString();
+      const hasCoords = isValidLatLon(lat, lon);
+      const mapLat = hasCoords ? lat : safeNumber(org.center[0], 4.896);
+      const mapLon = hasCoords ? lon : safeNumber(org.center[1], -1.7554);
+
+      const newDeviceId =
+        serverRecord && serverRecord.device_id
+          ? String(serverRecord.device_id)
+          : `dev-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+
+      const createdDevice = {
+        device_id: newDeviceId,
+        organization_id: state.activeOrgId,
+        label: payload.label || `${payload.manufacturer} ${payload.model}`,
+        imei: payload.imei,
+        manufacturer: payload.manufacturer,
+        model: payload.model,
+        protocol_code: payload.protocol_code,
+        status: payload.status,
+        serial_number: payload.serial_number || null,
+        sim_iccid: payload.sim_iccid || null,
+        sim_msisdn: payload.sim_msisdn || null,
+        recorded_at: nowIso,
+        received_at: nowIso,
+        latitude: mapLat,
+        longitude: mapLon,
+        speed_kph: 0.0,
+        heading_deg: 0,
+        ignition: payload.status === 'active',
+        battery_pct: 100,
+        alert_flag: false,
+        vendor_extras: {
+          protocol_code: payload.protocol_code,
+          has_initial_coords: hasCoords,
+          sim_iccid: payload.sim_iccid || undefined,
+          sim_msisdn: payload.sim_msisdn || undefined,
+        },
+      };
+
+      state.devices.unshift(createdDevice);
+      state.positionsByDevice[newDeviceId] = [
+        {
+          position_id: state.nextPositionId++,
+          recorded_at: nowIso,
+          latitude: mapLat,
+          longitude: mapLon,
+          speed_kph: 0.0,
+          heading_deg: 0,
+          altitude_m: 15,
+          ignition: payload.status === 'active',
+          odometer_km: 0.0,
+          is_valid_fix: hasCoords,
+        },
+      ];
+      state.selectedDeviceId = newDeviceId;
+      state.scrubIndex = 0;
+
+      appendLog(`Registered ${createdDevice.label} (IMEI ${createdDevice.imei})`);
+      showToast('Device Added', `${createdDevice.label} (${createdDevice.imei}) added to ${org.name}.`, 'success');
+      renderAll(false);
+      focusDeviceOnMap(newDeviceId);
+    }
+
+    async function handleAddDeviceSubmit(e) {
+      e.preventDefault();
+      setAddDeviceError('');
+
+      const imeiRaw = document.getElementById('new-dev-imei').value.trim();
+      const labelRaw = document.getElementById('new-dev-label').value.trim();
+      const mfrSelectVal = document.getElementById('new-dev-manufacturer').value;
+      const customMfrRaw = document.getElementById('new-dev-custom-manufacturer').value.trim();
+      const manufacturer = mfrSelectVal === 'CUSTOM' ? customMfrRaw : mfrSelectVal;
+      const model = document.getElementById('new-dev-model').value.trim();
+      const protocolCode = document.getElementById('new-dev-protocol').value.trim();
+      const devStatus = document.getElementById('new-dev-status').value;
+      const serialNumber = document.getElementById('new-dev-serial').value.trim();
+      const simIccid = document.getElementById('new-dev-iccid').value.trim();
+      const simMsisdn = document.getElementById('new-dev-msisdn').value.trim();
+      const latRaw = document.getElementById('new-dev-lat').value.trim();
+      const lonRaw = document.getElementById('new-dev-lon').value.trim();
+
+      if (!/^[A-Za-z0-9]{8,32}$/.test(imeiRaw)) {
+        setAddDeviceError('IMEI must be 8 to 32 alphanumeric characters.');
+        return;
+      }
+      if (!manufacturer) {
+        setAddDeviceError('Manufacturer is required.');
+        return;
+      }
+      if (!model || !protocolCode) {
+        setAddDeviceError('Model and protocol_code are required.');
+        return;
+      }
+
+      const hasLat = latRaw !== '';
+      const hasLon = lonRaw !== '';
+      let parsedLat = null;
+      let parsedLon = null;
+      if (hasLat || hasLon) {
+        if (!hasLat || !hasLon) {
+          setAddDeviceError('Provide both initial latitude and longitude, or leave both blank.');
+          return;
+        }
+        parsedLat = Number(latRaw);
+        parsedLon = Number(lonRaw);
+        if (!isValidLatLon(parsedLat, parsedLon)) {
+          setAddDeviceError('Latitude must be between -90 and 90, and longitude between -180 and 180.');
+          return;
+        }
+      }
+
+      if (hasDuplicateImei(imeiRaw)) {
+        setAddDeviceError(`Duplicate IMEI "${imeiRaw}" already exists in fleet inventory (409 Conflict).`);
+        return;
+      }
+
+      const requestPayload = {
+        imei: imeiRaw,
+        label: labelRaw || undefined,
+        manufacturer,
+        model,
+        protocol_code: protocolCode,
+        status: devStatus,
+        serial_number: serialNumber || null,
+        sim_iccid: simIccid || null,
+        sim_msisdn: simMsisdn || null,
+        initial_latitude: parsedLat,
+        initial_longitude: parsedLon,
+      };
+
+      const submitBtn = document.getElementById('submit-add-device-btn');
+      if (submitBtn) submitBtn.disabled = true;
+
+      try {
+        const base = normalizeBaseUrl(document.getElementById('api-url-input').value);
+        if (!state.demoMode && base) {
+          const url = `${base}/devices?organization_id=${encodeURIComponent(state.activeOrgId)}`;
+          const resp = await fetchJsonSafe(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(requestPayload),
+          });
+
+          if (resp) {
+            if (resp.status === 409) {
+              const detail =
+                resp.data && resp.data.detail
+                  ? String(resp.data.detail)
+                  : `Duplicate IMEI "${imeiRaw}" already registered.`;
+              setAddDeviceError(detail);
+              return;
+            }
+            if (resp.ok && resp.data) {
+              addDeviceToLocalState(requestPayload, parsedLat, parsedLon, resp.data);
+              document.getElementById('add-device-form').reset();
+              syncManufacturerDefaults();
+              closeAddDeviceModal();
+              return;
+            }
+            if (!resp.ok) {
+              const detail =
+                resp.data && resp.data.detail
+                  ? String(resp.data.detail)
+                  : `Backend returned HTTP ${resp.status}.`;
+              setAddDeviceError(detail);
+              return;
+            }
+          }
+
+          // Backend unreachable -> fall back cleanly to local state
+          state.apiConnected = false;
+          state.demoMode = true;
+          renderStreamStatus();
+        }
+
+        addDeviceToLocalState(requestPayload, parsedLat, parsedLon, null);
+        document.getElementById('add-device-form').reset();
+        syncManufacturerDefaults();
+        closeAddDeviceModal();
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    }
+
+    // =========================================================================
+    // Event Binding & Lifecycle
+    // =========================================================================
+    function bindEvents() {
+      document.getElementById('org-selector').addEventListener('change', async (e) => {
+        stopTripPlayback();
+        state.activeOrgId = e.target.value;
+        const orgDevices = getOrgDevices();
+        state.selectedDeviceId = orgDevices.length ? orgDevices[0].device_id : null;
+        state.scrubIndex = null;
+        appendLog(`Switched tenant to ${getActiveOrg().name}`);
+        if (!state.demoMode) {
+          await syncFromBackend(false);
+        } else {
+          renderAll(true);
+        }
+      });
+
+      document.getElementById('connect-api-btn').addEventListener('click', () => {
+        syncFromBackend(true);
+      });
+
+      document.getElementById('toggle-demo-mode-btn').addEventListener('click', async () => {
+        if (!state.demoMode) {
+          closeEventSource();
+          state.demoMode = true;
+          state.apiConnected = false;
+          renderStreamStatus();
+          appendLog('Switched to local simulation mode');
+          showToast('Simulation Mode', 'Using local telemetry & alerts generator.', 'info');
+        } else {
+          await syncFromBackend(true);
+        }
+      });
+
+      document.getElementById('toggle-stream-btn').addEventListener('click', () => {
+        state.streamPaused = !state.streamPaused;
+        if (!state.demoMode && !state.streamPaused) {
+          connectLiveSse();
+        } else if (!state.demoMode && state.streamPaused) {
+          closeEventSource();
+        }
+        renderStreamStatus();
+        appendLog(state.streamPaused ? 'Stream paused' : 'Stream resumed');
+      });
+
+      document.getElementById('device-search-input').addEventListener('input', renderDeviceList);
+      document.getElementById('protocol-filter').addEventListener('change', renderDeviceList);
+      document.getElementById('ignition-filter').addEventListener('change', renderDeviceList);
+      document.getElementById('alert-type-filter').addEventListener('change', renderOpenAlerts);
+
+      document.getElementById('bbox-sync-checkbox').addEventListener('change', (e) => {
+        state.bboxSync = Boolean(e.target.checked);
+        updateViewportBbox();
+        renderDeviceList();
+      });
+
+      document.getElementById('toggle-geofences-btn').addEventListener('click', (e) => {
+        state.showGeofences = !state.showGeofences;
+        e.currentTarget.textContent = `Geofences: ${state.showGeofences ? 'ON' : 'OFF'}`;
+        syncMapLayers(false);
+      });
+
+      document.getElementById('toggle-trail-btn').addEventListener('click', (e) => {
+        state.showTrail = !state.showTrail;
+        e.currentTarget.textContent = `LineString: ${state.showTrail ? 'ON' : 'OFF'}`;
+        syncTripTrailLayer();
+      });
+
+      document.getElementById('sim-step-btn').addEventListener('click', () => {
+        simulatePositionUpdate(state.selectedDeviceId);
+      });
+
+      document.getElementById('sim-alert-btn').addEventListener('click', () => {
+        triggerSimulatedAlert();
+      });
+
+      document.getElementById('trip-playback-btn').addEventListener('click', toggleTripPlayback);
+
+      document.getElementById('trip-scrubber').addEventListener('input', (e) => {
+        stopTripPlayback();
+        state.scrubIndex = safeNumber(e.target.value, 0);
+        renderTripInspector();
+        syncTripTrailLayer();
+      });
+
+      document.querySelectorAll('.trip-window-btn').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          stopTripPlayback();
+          state.tripHours = safeNumber(btn.getAttribute('data-trip-hours'), 24);
+          state.scrubIndex = null;
+          document.querySelectorAll('.trip-window-btn').forEach((b) => {
+            b.className = 'trip-window-btn px-2.5 py-1 rounded-lg text-xs font-medium bg-slateops-850 hover:bg-slateops-750 text-slate-300 border border-slateops-750 cursor-pointer';
+          });
+          btn.className = 'trip-window-btn px-2.5 py-1 rounded-lg text-xs font-medium bg-sky-500/20 text-sky-300 border border-sky-500/35 cursor-pointer';
+          if (!state.demoMode && state.apiConnected) {
+            await fetchTripHistoryForSelected();
+          }
+          renderTripInspector();
+          syncTripTrailLayer();
+        });
+      });
+
+      // Drawer
+      document.getElementById('open-rules-drawer-btn').addEventListener('click', openRulesDrawer);
+      document.getElementById('close-rules-drawer-btn').addEventListener('click', closeRulesDrawer);
+      document.getElementById('rules-drawer-backdrop').addEventListener('click', (e) => {
+        if (e.target.id === 'rules-drawer-backdrop') closeRulesDrawer();
+      });
+      document.getElementById('new-rule-type').addEventListener('change', syncRuleFormFields);
+
+      // Add Device Modal
+      document.getElementById('open-add-device-btn').addEventListener('click', openAddDeviceModal);
+      document.getElementById('fleet-add-device-btn').addEventListener('click', openAddDeviceModal);
+      document.getElementById('close-add-device-modal-btn').addEventListener('click', closeAddDeviceModal);
+      document.getElementById('cancel-add-device-btn').addEventListener('click', closeAddDeviceModal);
+      document.getElementById('add-device-modal-backdrop').addEventListener('click', (e) => {
+        if (e.target.id === 'add-device-modal-backdrop') closeAddDeviceModal();
+      });
+
+      // Remove / Retire Device Modal
+      document.getElementById('close-remove-device-modal-btn').addEventListener('click', closeRemoveDeviceModal);
+      document.getElementById('cancel-remove-device-btn').addEventListener('click', closeRemoveDeviceModal);
+      document.getElementById('remove-device-modal-backdrop').addEventListener('click', (e) => {
+        if (e.target.id === 'remove-device-modal-backdrop') closeRemoveDeviceModal();
+      });
+      document.getElementById('confirm-remove-device-btn').addEventListener('click', handleConfirmRemoveDevice);
+      document.getElementById('add-device-form').addEventListener('submit', handleAddDeviceSubmit);
+
+      document.getElementById('add-geofence-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const name = document.getElementById('new-gf-name').value.trim();
+        const rawGeo = document.getElementById('new-gf-geojson').value.trim();
+        if (!name) return;
+
+        const parsed = safeJsonParse(rawGeo, null);
+        const candidate = {
+          geofence_id: `gf-${Date.now()}`,
+          organization_id: state.activeOrgId,
+          name,
+          description: 'Custom GeoJSON polygon',
+          fence_type: 'polygon',
+          is_active: true,
+          geojson: parsed,
+        };
+        const rings = extractGeofenceLatLngRings(candidate);
+        if (!rings.length) {
+          showToast('Invalid GeoJSON', 'Provide a valid GeoJSON Polygon with >= 3 coordinates.', 'danger');
+          return;
+        }
+
+        state.geofences.unshift(candidate);
+        document.getElementById('new-gf-name').value = '';
+        renderDrawerGeofences();
+        populateGeofenceSelect();
+        renderKpis();
+        syncMapLayers(false);
+        appendLog(`Added geofence "${name}"`);
+        showToast('Geofence Created', `Added "${name}" to active tenant.`, 'success');
+      });
+
+      document.getElementById('add-rule-form').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const name = document.getElementById('new-rule-name').value.trim();
+        const ruleType = document.getElementById('new-rule-type').value;
+        const severity = document.getElementById('new-rule-severity').value;
+        if (!name) return;
+
+        let threshold = {};
+        let geofenceId = null;
+
+        if (ruleType === 'overspeed') {
+          threshold = {
+            max_speed_kph: safeNumber(document.getElementById('new-rule-max-speed').value, 85),
+            cooldown_seconds: safeNumber(document.getElementById('new-rule-cooldown').value, 300),
+          };
+        } else if (ruleType === 'offline_timeout') {
+          threshold = {
+            timeout_seconds: safeNumber(document.getElementById('new-rule-timeout').value, 900),
+          };
+        } else {
+          geofenceId = document.getElementById('new-rule-geofence').value || null;
+          threshold = { transition: ruleType };
+        }
+
+        state.alertRules.unshift({
+          rule_id: `rule-${Date.now()}`,
+          organization_id: state.activeOrgId,
+          name,
+          rule_type: ruleType,
+          geofence_id: geofenceId,
+          threshold_config: threshold,
+          severity,
+          is_active: true,
+        });
+
+        document.getElementById('new-rule-name').value = '';
+        renderDrawerRules();
+        appendLog(`Created rule "${name}" (${ruleType})`);
+        showToast('Alert Rule Saved', `Added "${name}"`, 'success');
+      });
+
+      window.addEventListener('resize', () => {
+        if (mapInstance) {
+          try {
+            mapInstance.invalidateSize();
+          } catch (_err) {
+            // Ignore
+          }
+        }
+        drawFallbackCanvas();
+      });
+
+      window.addEventListener('beforeunload', () => {
+        stopTripPlayback();
+        closeEventSource();
+      });
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+      initMap();
+      bindEvents();
+      renderAll(true);
+
+      setInterval(() => {
+        if (state.demoMode && !state.streamPaused) {
+          simulatePositionUpdate(null);
+        }
+      }, 2800);
+    });
+  </script>
+</body>
+</html>
